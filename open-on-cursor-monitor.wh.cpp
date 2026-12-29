@@ -125,8 +125,10 @@ void Place(HWND hwnd, HMONITOR target, bool autoMaximize) {
                                     (style & WS_THICKFRAME) != 0);
     wp.flags = WPF_ASYNCWINDOWPLACEMENT;
     wp.ptMaxPosition = {-1, -1};
-    wp.showCmd = maximize ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
-    SetWindowPlacement(hwnd, &wp);
+    // A maximized window ignores a changed restore rectangle until restored.
+    wp.showCmd = maximize && !wasMax ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+    if (SetWindowPlacement(hwnd, &wp) && wasMax)
+        ShowWindowAsync(hwnd, SW_MAXIMIZE);
 }
 }  // namespace
 
