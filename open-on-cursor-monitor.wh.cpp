@@ -129,3 +129,120 @@ void Place(HWND hwnd, HMONITOR target, bool autoMaximize) {
     SetWindowPlacement(hwnd, &wp);
 }
 }  // namespace
+
+namespace {
+std::atomic<bool> autoMaximize{true};
+HANDLE worker;
+HANDLE stopEvent;
+
+struct Pending {
+    DWORD pid;
+    HMONITOR monitor;
+    ULONGLONG due;
+};
+
+// Only the event thread accesses this state. A null monitor marks a window
+// we've already handled. A destroy event releases the entry for handle reuse.
+std::unordered_map<HWND, Pending> seen;
+UINT_PTR timer;
+constexpr UINT settleMs = 100;
+
+BOOL CALLBACK Remember(HWND hwnd, LPARAM) {
+    if (IsWindowVisible(hwnd)) seen.try_emplace(hwnd, Pending{});
+    return TRUE;
+}
+
+void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
+                      LONG child, DWORD, DWORD) {
+    if (!hwnd) return;
+    if (event == EVENT_SYSTEM_MOVESIZESTART) {
+        if (auto it = seen.find(hwnd); it != seen.end()) it->second.monitor = nullptr;
+        return;
+    }
+    if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
+    if (event == EVENT_OBJECT_DESTROY) {
+        seen.erase(hwnd);
+        return;
+    }
+    if (seen.contains(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd ||
+        GetWindow(hwnd, GW_OWNER)) return;
+
+    POINT point;
+    DWORD pid;
+    if (!GetWindowThreadProcessId(hwnd, &pid) || !GetCursorPos(&point)) return;
+    auto target = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    seen.emplace(hwnd, Pending{pid, target, GetTickCount64() + settleMs});
+    if (!timer) timer = SetTimer(nullptr, 0, 25, nullptr);
+}
+
+void ProcessPending() {
+    bool more = false;
+    const auto now = GetTickCount64();
+    for (auto& [hwnd, entry] : seen) {
+        if (!entry.monitor) continue;
+        if (entry.due > now) {
+            more = true;
+            continue;
+        }
+        auto target = entry.monitor;
+        entry.monitor = nullptr;
+        DWORD pid;
+        if (GetWindowThreadProcessId(hwnd, &pid) && pid == entry.pid)
+            Place(hwnd, target, autoMaximize.load());
+    }
+    if (!more) {
+        KillTimer(nullptr, timer);
+        timer = 0;
+    }
+}
+
+DWORD WINAPI Watch(void*) {
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    auto windows = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+                                   nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    auto drag = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART,
+                                nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    if (windows && drag) {
+        EnumWindows(Remember, 0);
+        while (MsgWaitForMultipleObjects(1, &stopEvent, FALSE, INFINITE, QS_ALLINPUT)
+               == WAIT_OBJECT_0 + 1) {
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_TIMER && !msg.hwnd && msg.wParam == timer)
+                    ProcessPending();
+                else
+                    DispatchMessage(&msg);
+            }
+        }
+    }
+    if (timer) KillTimer(nullptr, timer);
+    if (drag) UnhookWinEvent(drag);
+    if (windows) UnhookWinEvent(windows);
+    seen.clear();
+    return 0;
+}
+}  // namespace
+
+void Wh_ModSettingsChanged() {
+    autoMaximize = Wh_GetIntSetting(L"autoMaximize") != 0;
+}
+
+BOOL Wh_ModInit() {
+    // File Explorer can also run folder windows in separate processes.
+    DWORD shellPid = 0;
+    if (GetWindowThreadProcessId(GetShellWindow(), &shellPid) &&
+        shellPid != GetCurrentProcessId()) return FALSE;
+    Wh_ModSettingsChanged();
+    stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!stopEvent) return FALSE;
+    worker = CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr);
+    if (!worker) CloseHandle(stopEvent);
+    return worker != nullptr;
+}
+
+void Wh_ModUninit() {
+    SetEvent(stopEvent);
+    WaitForSingleObject(worker, INFINITE);
+    CloseHandle(worker);
+    CloseHandle(stopEvent);
+}
