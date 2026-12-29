@@ -1,0 +1,294 @@
+// ==WindhawkMod==
+// @id              open-on-cursor-monitor
+// @name            Open on Cursor Monitor
+// @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
+// @version         1.0.0
+// @author          whisperers26
+// @github          https://github.com/whisperers26
+// @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lshcore -ldwmapi
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Open on Cursor Monitor
+
+Place new app windows on the screen under the pointer when they first appear.
+Auto-maximize is on by default. Turn it off to keep the app's usual window
+size or maximized state. Oversized windows are fitted to the work area.
+
+Existing windows, owned dialogs and tool windows are left alone. Switching
+to an existing window or opening a tab does not trigger a move.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- autoMaximize: true
+  $name: Auto-maximize
+  $description: Maximize new windows that support it. Turn off to keep the app's normal launch size and state.
+*/
+// ==/WindhawkModSettings==
+
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellscalingapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <unordered_map>
+
+namespace {
+struct Display {
+    RECT work;
+    UINT dpi;
+};
+
+bool ReadDisplay(HMONITOR monitor, Display& out) {
+    MONITORINFO info{sizeof(info)};
+    if (!monitor || !GetMonitorInfo(monitor, &info)) return false;
+
+    // WINDOWPLACEMENT uses workspace coordinates for non-tool windows.
+    out.work = info.rcWork;
+    OffsetRect(&out.work, info.rcMonitor.left - info.rcWork.left,
+               info.rcMonitor.top - info.rcWork.top);
+    UINT y;
+    if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &out.dpi, &y)))
+        out.dpi = 96;
+    return true;
+}
+
+RECT FitWindow(RECT rect, const Display& from, const Display& to, bool resizable) {
+    // Preserve the size in logical units and the relative position in the
+    // available travel range. A window against an edge stays against that edge.
+    auto fit = [&](LONG& start, LONG& end, LONG a, LONG b, LONG c, LONG d) {
+        LONG size = end - start;
+        LONG travel = b - a - size;
+        LONG scaled = MulDiv(size, to.dpi, from.dpi);
+        if (resizable) scaled = std::min(scaled, d - c);
+        LONG room = std::max(0L, d - c - scaled);
+        LONG offset = travel > 0
+            ? MulDiv(std::clamp(start - a, 0L, travel), room, travel)
+            : room / 2;
+        start = c + offset;
+        end = start + scaled;
+    };
+    fit(rect.left, rect.right, from.work.left, from.work.right,
+        to.work.left, to.work.right);
+    fit(rect.top, rect.bottom, from.work.top, from.work.bottom,
+        to.work.top, to.work.bottom);
+    return rect;
+}
+}  // namespace
+
+namespace {
+bool AppWindow(HWND hwnd) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER))
+        return false;
+    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
+        (style & WS_CAPTION) != WS_CAPTION ||
+        !(style & (WS_SYSMENU | WS_THICKFRAME)))
+        return false;
+
+    wchar_t name[128];
+    if (!GetClassName(hwnd, name, ARRAYSIZE(name))) return false;
+    for (auto skip : {L"#32770", L"Windows.UI.Core.CoreWindow", L"Shell_TrayWnd",
+                      L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW"}) {
+        if (!lstrcmpi(name, skip)) return false;
+    }
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    // GetWindowTextLength synchronously messages windows owned by Explorer
+    // when running inside Explorer. Avoid blocking the watcher on its host.
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return !cloaked && (pid == GetCurrentProcessId() || GetWindowTextLength(hwnd) > 0);
+}
+
+struct SizeCheck {
+    RECT expected;
+    UINT srcDpi;
+    UINT destDpi;
+};
+
+void CorrectDoubleScaling(HWND hwnd, HMONITOR target, const SizeCheck& check) {
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != target ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    RECT r = wp.rcNormalPosition;
+    const RECT& wanted = check.expected;
+    auto scaledTwice = [&](LONG actual, LONG expected) {
+        return abs(actual - expected) > 3 &&
+               abs(actual - MulDiv(expected, check.destDpi, check.srcDpi)) <= 3;
+    };
+    // Electron may apply WM_DPICHANGED on top of the move. Only correct
+    // the exact extra DPI ratio, never an unrelated app or user resize.
+    if (!scaledTwice(r.right - r.left, wanted.right - wanted.left) ||
+        !scaledTwice(r.bottom - r.top, wanted.bottom - wanted.top)) return;
+    wp.rcNormalPosition = wanted;
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    wp.showCmd = SW_SHOWNOACTIVATE;
+    SetWindowPlacement(hwnd, &wp);
+}
+
+void Place(HWND hwnd, HMONITOR target, bool autoMaximize, SizeCheck& check) {
+    if (!AppWindow(hwnd)) return;
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(hwnd, &wp) || IsRectEmpty(&wp.rcNormalPosition)) return;
+
+    const auto current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    const auto style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    const bool wasMax = IsZoomed(hwnd);
+    const bool maximize = wasMax || (autoMaximize && (style & WS_MAXIMIZEBOX));
+    if (current == target) {
+        if (maximize && !wasMax) ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        return;
+    }
+
+    Display from, to;
+    if (!ReadDisplay(current, from) || !ReadDisplay(target, to)) return;
+    wp.rcNormalPosition = FitWindow(wp.rcNormalPosition, from, to,
+                                    (style & WS_THICKFRAME) != 0);
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    wp.ptMaxPosition = {-1, -1};
+    // A maximized window ignores a changed restore rectangle until restored.
+    wp.showCmd = maximize && !wasMax ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+    if (!SetWindowPlacement(hwnd, &wp)) return;
+    if (wasMax) ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    if (!maximize && from.dpi != to.dpi)
+        check = {wp.rcNormalPosition, from.dpi, to.dpi};
+}
+}  // namespace
+
+namespace {
+std::atomic<bool> autoMaximize{true};
+HANDLE worker;
+HANDLE stopEvent;
+
+struct Pending {
+    DWORD pid;
+    HMONITOR monitor;
+    ULONGLONG due;
+    SizeCheck check{};
+};
+
+// Only the event thread accesses this state. A null monitor marks a window
+// we've already handled. A destroy event releases the entry for handle reuse.
+std::unordered_map<HWND, Pending> seen;
+UINT_PTR timer;
+constexpr UINT settleMs = 100;
+
+BOOL CALLBACK Remember(HWND hwnd, LPARAM) {
+    if (IsWindowVisible(hwnd)) seen.try_emplace(hwnd, Pending{});
+    return TRUE;
+}
+
+void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
+                      LONG child, DWORD, DWORD) {
+    if (!hwnd) return;
+    if (event == EVENT_SYSTEM_MOVESIZESTART) {
+        if (auto it = seen.find(hwnd); it != seen.end()) it->second.monitor = nullptr;
+        return;
+    }
+    if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
+    if (event == EVENT_OBJECT_DESTROY) {
+        seen.erase(hwnd);
+        return;
+    }
+    if (seen.contains(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd ||
+        GetWindow(hwnd, GW_OWNER)) return;
+
+    POINT point;
+    DWORD pid;
+    if (!GetWindowThreadProcessId(hwnd, &pid) || !GetCursorPos(&point)) return;
+    auto target = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    seen.emplace(hwnd, Pending{pid, target, GetTickCount64() + settleMs});
+    if (!timer) timer = SetTimer(nullptr, 0, 25, nullptr);
+}
+
+void ProcessPending() {
+    bool more = false;
+    const auto now = GetTickCount64();
+    for (auto& [hwnd, entry] : seen) {
+        if (!entry.monitor) continue;
+        if (entry.due > now) {
+            more = true;
+            continue;
+        }
+        auto target = entry.monitor;
+        entry.monitor = nullptr;
+        DWORD pid;
+        if (!GetWindowThreadProcessId(hwnd, &pid) || pid != entry.pid) continue;
+        if (entry.check.srcDpi) {
+            CorrectDoubleScaling(hwnd, target, entry.check);
+        } else {
+            Place(hwnd, target, autoMaximize.load(), entry.check);
+            if (entry.check.srcDpi) {
+                entry.monitor = target;
+                entry.due = now + 200;
+                more = true;
+            }
+        }
+    }
+    if (!more) {
+        KillTimer(nullptr, timer);
+        timer = 0;
+    }
+}
+
+DWORD WINAPI Watch(void*) {
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    auto windows = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+                                   nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    auto drag = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART,
+                                nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    if (windows && drag) {
+        EnumWindows(Remember, 0);
+        while (MsgWaitForMultipleObjects(1, &stopEvent, FALSE, INFINITE, QS_ALLINPUT)
+               == WAIT_OBJECT_0 + 1) {
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_TIMER && !msg.hwnd && msg.wParam == timer)
+                    ProcessPending();
+                else
+                    DispatchMessage(&msg);
+            }
+        }
+    }
+    if (timer) KillTimer(nullptr, timer);
+    if (drag) UnhookWinEvent(drag);
+    if (windows) UnhookWinEvent(windows);
+    seen.clear();
+    return 0;
+}
+}  // namespace
+
+void Wh_ModSettingsChanged() {
+    autoMaximize = Wh_GetIntSetting(L"autoMaximize") != 0;
+}
+
+BOOL Wh_ModInit() {
+    // File Explorer can also run folder windows in separate processes.
+    DWORD shellPid = 0;
+    if (GetWindowThreadProcessId(GetShellWindow(), &shellPid) &&
+        shellPid != GetCurrentProcessId()) return FALSE;
+    Wh_ModSettingsChanged();
+    stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!stopEvent) return FALSE;
+    worker = CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr);
+    if (!worker) CloseHandle(stopEvent);
+    return worker != nullptr;
+}
+
+void Wh_ModUninit() {
+    SetEvent(stopEvent);
+    WaitForSingleObject(worker, INFINITE);
+    CloseHandle(worker);
+    CloseHandle(stopEvent);
+}
