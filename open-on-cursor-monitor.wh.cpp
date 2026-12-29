@@ -103,7 +103,11 @@ bool AppWindow(HWND hwnd) {
     }
     DWORD cloaked = 0;
     DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-    return !cloaked && GetWindowTextLength(hwnd) > 0;
+    // GetWindowTextLength synchronously messages windows owned by Explorer
+    // when running inside Explorer. Avoid blocking the watcher on its host.
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return !cloaked && (pid == GetCurrentProcessId() || GetWindowTextLength(hwnd) > 0);
 }
 
 struct SizeCheck {
