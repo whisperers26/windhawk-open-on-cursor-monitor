@@ -86,6 +86,11 @@ int main() {
     h = open(SW_SHOWNORMAL, 0, WS_CAPTION | WS_SYSMENU);
     Check(screen(h) == dest && !IsZoomed(h), "fixed-size window moves without maximize");
     DestroyWindow(h);
+    // VS Code uses a custom title bar with no WS_SYSMENU.
+    h = open(SW_SHOWNORMAL, WS_EX_WINDOWEDGE,
+             WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+    Check(screen(h) == dest && IsZoomed(h), "custom title bar without system menu");
+    DestroyWindow(h);
     setting = 0;
     Wh_ModSettingsChanged();
     h = open(SW_SHOWNORMAL);

@@ -91,7 +91,8 @@ bool AppWindow(HWND hwnd) {
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
     LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
     if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
-        (style & WS_CAPTION) != WS_CAPTION || !(style & WS_SYSMENU))
+        (style & WS_CAPTION) != WS_CAPTION ||
+        !(style & (WS_SYSMENU | WS_THICKFRAME)))
         return false;
 
     wchar_t name[128];
