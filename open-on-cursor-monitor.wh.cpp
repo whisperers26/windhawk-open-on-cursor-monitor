@@ -106,7 +106,34 @@ bool AppWindow(HWND hwnd) {
     return !cloaked && GetWindowTextLength(hwnd) > 0;
 }
 
-void Place(HWND hwnd, HMONITOR target, bool autoMaximize) {
+struct SizeCheck {
+    RECT expected;
+    UINT srcDpi;
+    UINT destDpi;
+};
+
+void CorrectDoubleScaling(HWND hwnd, HMONITOR target, const SizeCheck& check) {
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != target ||
+        !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    RECT r = wp.rcNormalPosition;
+    const RECT& wanted = check.expected;
+    auto scaledTwice = [&](LONG actual, LONG expected) {
+        return abs(actual - expected) > 3 &&
+               abs(actual - MulDiv(expected, check.destDpi, check.srcDpi)) <= 3;
+    };
+    // Electron may apply WM_DPICHANGED on top of the move. Only correct
+    // the exact extra DPI ratio, never an unrelated app or user resize.
+    if (!scaledTwice(r.right - r.left, wanted.right - wanted.left) ||
+        !scaledTwice(r.bottom - r.top, wanted.bottom - wanted.top)) return;
+    wp.rcNormalPosition = wanted;
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    wp.showCmd = SW_SHOWNOACTIVATE;
+    SetWindowPlacement(hwnd, &wp);
+}
+
+void Place(HWND hwnd, HMONITOR target, bool autoMaximize, SizeCheck& check) {
     if (!AppWindow(hwnd)) return;
     WINDOWPLACEMENT wp{sizeof(wp)};
     if (!GetWindowPlacement(hwnd, &wp) || IsRectEmpty(&wp.rcNormalPosition)) return;
@@ -128,8 +155,10 @@ void Place(HWND hwnd, HMONITOR target, bool autoMaximize) {
     wp.ptMaxPosition = {-1, -1};
     // A maximized window ignores a changed restore rectangle until restored.
     wp.showCmd = maximize && !wasMax ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
-    if (SetWindowPlacement(hwnd, &wp) && wasMax)
-        ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    if (!SetWindowPlacement(hwnd, &wp)) return;
+    if (wasMax) ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    if (!maximize && from.dpi != to.dpi)
+        check = {wp.rcNormalPosition, from.dpi, to.dpi};
 }
 }  // namespace
 
@@ -142,6 +171,7 @@ struct Pending {
     DWORD pid;
     HMONITOR monitor;
     ULONGLONG due;
+    SizeCheck check{};
 };
 
 // Only the event thread accesses this state. A null monitor marks a window
@@ -190,8 +220,17 @@ void ProcessPending() {
         auto target = entry.monitor;
         entry.monitor = nullptr;
         DWORD pid;
-        if (GetWindowThreadProcessId(hwnd, &pid) && pid == entry.pid)
-            Place(hwnd, target, autoMaximize.load());
+        if (!GetWindowThreadProcessId(hwnd, &pid) || pid != entry.pid) continue;
+        if (entry.check.srcDpi) {
+            CorrectDoubleScaling(hwnd, target, entry.check);
+        } else {
+            Place(hwnd, target, autoMaximize.load(), entry.check);
+            if (entry.check.srcDpi) {
+                entry.monitor = target;
+                entry.due = now + 200;
+                more = true;
+            }
+        }
     }
     if (!more) {
         KillTimer(nullptr, timer);
