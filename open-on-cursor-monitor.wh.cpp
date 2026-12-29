@@ -82,3 +82,50 @@ RECT FitWindow(RECT rect, const Display& from, const Display& to, bool resizable
     return rect;
 }
 }  // namespace
+
+namespace {
+bool AppWindow(HWND hwnd) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER))
+        return false;
+    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
+        (style & WS_CAPTION) != WS_CAPTION || !(style & WS_SYSMENU))
+        return false;
+
+    wchar_t name[128];
+    if (!GetClassName(hwnd, name, ARRAYSIZE(name))) return false;
+    for (auto skip : {L"#32770", L"Windows.UI.Core.CoreWindow", L"Shell_TrayWnd",
+                      L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW"}) {
+        if (!lstrcmpi(name, skip)) return false;
+    }
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return !cloaked && GetWindowTextLength(hwnd) > 0;
+}
+
+void Place(HWND hwnd, HMONITOR target, bool autoMaximize) {
+    if (!AppWindow(hwnd)) return;
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    if (!GetWindowPlacement(hwnd, &wp) || IsRectEmpty(&wp.rcNormalPosition)) return;
+
+    const auto current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    const auto style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    const bool wasMax = IsZoomed(hwnd);
+    const bool maximize = wasMax || (autoMaximize && (style & WS_MAXIMIZEBOX));
+    if (current == target) {
+        if (maximize && !wasMax) ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        return;
+    }
+
+    Display from, to;
+    if (!ReadDisplay(current, from) || !ReadDisplay(target, to)) return;
+    wp.rcNormalPosition = FitWindow(wp.rcNormalPosition, from, to,
+                                    (style & WS_THICKFRAME) != 0);
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    wp.ptMaxPosition = {-1, -1};
+    wp.showCmd = maximize ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+    SetWindowPlacement(hwnd, &wp);
+}
+}  // namespace
