@@ -62,6 +62,27 @@ static void Check(bool pass, const char* what) {
     failures += !pass;
 }
 
+static void TestReveal() {
+    auto first = reinterpret_cast<HMONITOR>(1);
+    auto second = reinterpret_cast<HMONITOR>(2);
+    RECT screen{-2560, 0, 0, 1440}, hidden{-2560, 1438, 0, 1510};
+    Check(AtBar({-1100,1439}, hidden, screen), "hover at the taskbar edge");
+    Check(!AtBar({-1100,1450}, hidden, screen), "hidden bar cannot catch neighbouring screen");
+    Check(!AllowReveal(first, false, false, 10), "automatic app reveal blocked");
+    Check(AllowReveal(second, true, false, 10), "edge reveals its own display");
+    Check(TaskbarKey('T') && TaskbarKey('B') && !TaskbarKey('E'), "taskbar shortcuts exclude Explorer");
+    Check(AllowReveal(first, false, true, 10), "keyboard navigation allowed");
+    startDisplay = second;
+    startUntil = 200;
+    Check(!AllowReveal(first, false, false, 20) &&
+          AllowReveal(second, false, false, 20), "Start targets only its display");
+    Check(!AllowReveal(second, false, false, 210), "Start permission expires");
+    manualReveal = false;
+    Check(AllowReveal(first, false, false, 210), "opt-out restores normal reveal");
+    manualReveal = true;
+    startUntil = 0;
+}
+
 static void TestFolderClose() {
     HWND app = reinterpret_cast<HWND>(1);
     HWND tray = reinterpret_cast<HWND>(2);
@@ -93,6 +114,31 @@ static void TestFolderClose() {
     primary.Foreground(tray, 20, 4735, true, false, false);
     Check(primary.Closed(folder, 4782) && primary.previous == app &&
           primary.previousPid == 10, "primary Explorer close remembers the original app");
+    Check(IsSearchOrStartHost(L"C:\\Windows\\SystemApps\\SearchHost.exe") &&
+          IsSearchOrStartHost(L"StartMenuExperienceHost.exe") &&
+          !IsSearchOrStartHost(L"OtherSearchHost.exe"), "distinguish shell hosts from other apps");
+    auto search = initial;
+    search.Foreground(other, 30, 88875, false, false, false, true);
+    search.Foreground(tray, 20, 90015, true, true, false);
+    search.Foreground(folder, 20, 90047, false, false, true);
+    search.Foreground(tray, 20, 91453, true, false, false);
+    Check(search.Closed(folder, 91515) && search.previous == app &&
+          search.previousPid == 10, "Search before secondary launch keeps the actual app");
+    auto overlay = initial;
+    overlay.Foreground(tray, 20, 1000, true, true, false);
+    overlay.Foreground(other, 20, 1078, false, false, false, true);
+    overlay.Foreground(folder, 20, 1125, false, false, true);
+    overlay.Foreground(tray, 20, 2800, true, false, false);
+    Check(overlay.Closed(folder, 2850) && overlay.previous == app,
+          "transient shell focus between taskbar and folder does not cancel launch");
+    auto changed = initial;
+    changed.Foreground(other, 30, 100, false, false, false, true);
+    changed.Foreground(other, 11, 500, false, false, false);
+    changed.Foreground(tray, 20, 1000, true, true, false);
+    changed.Foreground(folder, 20, 1125, false, false, true);
+    changed.Foreground(tray, 20, 2800, true, false, false);
+    Check(changed.Closed(folder, 2850) && changed.previous == other &&
+          changed.previousPid == 11, "real app change after Search replaces the old target");
     auto keyboard = initial;
     keyboard.Foreground(tray, 20, 1000, true, false, false);
     keyboard.Foreground(folder, 20, 1031, false, false, true);
@@ -121,6 +167,7 @@ static BOOL CALLBACK Collect(HMONITOR m, HDC, RECT*, LPARAM list) {
 
 int main() {
     TestFolderClose();
+    TestReveal();
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Display big{{0, 0, 3840, 2160}, 192}, small{{-2560, 0, 0, 1440}, 144};
     auto fit = FitWindow({0, 0, 1200, 800}, big, small, true);
@@ -156,6 +203,15 @@ int main() {
     auto screen = [](HWND h) { return MonitorFromWindow(h, MONITOR_DEFAULTTONULL); };
     auto existing = open(SW_SHOWNORMAL);
     HWND fakeTray = open(SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
+    HWND custom = open(SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
+                       WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+    Check(!AppWindow(custom) && CanRestoreFocus(custom, GetCurrentProcessId()),
+          "captionless apps can regain focus without changing placement eligibility");
+    Check(!CanRestoreFocus(fakeTray, GetCurrentProcessId()), "tool windows cannot regain focus");
+    Check(!CanRestoreFocus(custom, GetCurrentProcessId()+1), "reject replaced process");
+    ShowWindow(custom, SW_HIDE);
+    Check(!CanRestoreFocus(custom, GetCurrentProcessId()), "hidden window cannot regain focus");
+    DestroyWindow(custom);
     foreground = focusInfo.hwndActive = fakeTray;
     pointerHit = existing;
     auto exerciseClose = [&]() {

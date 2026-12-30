@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.1.2
+// @version         1.2.0
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -22,10 +22,16 @@ size or maximized state. Oversized windows are fitted to the work area.
 Existing windows, owned dialogs and tool windows are left alone. Switching
 to an existing window or opening a tab does not trigger a move.
 
+Only reveal taskbars on purpose is on by default. With Windows auto-hide,
+use the screen edge, Start, or a taskbar shortcut such as Win+T or Win+B.
+This also blocks notification-driven reveals on supported builds. Turn it
+off to restore the normal Windows reveal behaviour.
+
 Prevent startup taskbar flashes is on by default. It clears the first
 attention request of a new background window once, shortly after launch.
 It also returns focus to the preceding app if closing File Explorer launched
-from any taskbar leaves the primary auto-hidden taskbar focused.
+from any taskbar leaves the primary auto-hidden taskbar focused. Temporary
+Start and Search windows are skipped when remembering the preceding app.
 Turn this off to retain Windows' usual focus handling and startup alerts.
 */
 // ==/WindhawkModReadme==
@@ -38,6 +44,9 @@ Turn this off to retain Windows' usual focus handling and startup alerts.
 - quietStartup: true
   $name: Prevent startup taskbar flashes
   $description: Clear initial background alerts and recover focus if closing Explorer leaves the main auto-hidden taskbar focused. Later alerts are unaffected.
+- manualReveal: true
+  $name: Only reveal taskbars on purpose
+  $description: Allow the taskbar edge, Start and taskbar shortcuts. Block automatic reveals, including app notifications. Requires Windows taskbar auto-hide.
 */
 // ==/WindhawkModSettings==
 
@@ -50,6 +59,9 @@ Turn this off to retain Windows' usual focus handling and startup alerts.
 #include <atomic>
 #include <unordered_map>
 #include <vector>
+#ifdef WH_MOD
+#include <windhawk_utils.h>
+#endif
 
 namespace {
 struct Display {
@@ -191,6 +203,156 @@ void Place(HWND hwnd, HMONITOR target, bool autoMaximize, SizeCheck& check) {
 namespace {
 std::atomic<bool> autoMaximize{true};
 std::atomic<bool> quietStartup{true};
+// Windows asks the taskbar to unhide before sending the accessibility
+// events used for placement. Make the decision at that earlier point.
+std::atomic<bool> manualReveal{true};
+std::atomic<ULONGLONG> shortcutUntil{};
+std::atomic<ULONGLONG> startUntil{};
+std::atomic<HMONITOR> startDisplay{};
+
+bool TaskbarKey(UINT key) {
+    switch (key) {
+        case 'T': case 'B': case 'A': case 'N': case 'S':
+        case 'W': case 'X': case 'K': case 'V': case VK_SPACE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool AllowReveal(HMONITOR display, bool overBar, bool keyboard, ULONGLONG now) {
+    return !manualReveal.load() || overBar || keyboard ||
+           now < shortcutUntil.load() ||
+           (now < startUntil.load() && display && display == startDisplay.load());
+}
+
+bool AtBar(POINT pt, const RECT& bar, const RECT& screen) {
+    // An auto-hidden bar overlaps its display by just a few pixels.
+    // The remainder can cover a neighbouring display's coordinates.
+    return PtInRect(&screen, pt) && PtInRect(&bar, pt);
+}
+
+#ifdef WH_MOD
+// These are private Windows 11 entry points, resolved by Windhawk for the
+// installed build. If a symbol isn't available, retain native behaviour.
+using UnhideFn = void WINAPI(void*, int, int);
+using SecondaryProc = LRESULT WINAPI(void*, HWND, UINT, WPARAM, LPARAM);
+using TrayProc = LRESULT WINAPI(void*, HWND, UINT, WPARAM, LPARAM, bool*);
+using StartFn = HRESULT WINAPI(void*, int, int);
+UnhideFn *nativePrimary, *nativeSecondary;
+SecondaryProc* nativeSecondaryProc;
+TrayProc* nativeTrayProc;
+StartFn* nativeStart;
+HMODULE taskbarModule, shellModule;
+
+struct TrayBinding {
+    void* object;
+    HWND window;
+};
+// A secondary tray receives its mouse and timer messages on its UI thread.
+// Bind the object to its HWND without relying on offsets in taskbar.dll.
+thread_local TrayBinding bindings[16]{};
+
+HWND SecondaryWindow(void* object) {
+    for (const auto& b : bindings)
+        if (b.object == object) return b.window;
+    return nullptr;
+}
+
+void NoteShortcut(UINT msg, WPARAM wp, LPARAM lp) {
+    if ((msg == WM_HOTKEY && (LOWORD(lp) & MOD_WIN) && TaskbarKey(HIWORD(lp))) ||
+        (msg == WM_SYSCOMMAND && (wp & 0xfff0) == SC_TASKLIST)) {
+        shortcutUntil = GetTickCount64() + 300;
+    }
+}
+
+LRESULT WINAPI SecondaryMessage(void* self, HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    TrayBinding* empty = nullptr;
+    for (auto& b : bindings) {
+        if (b.object == self || b.window == window) {
+            b = msg == WM_NCDESTROY ? TrayBinding{} : TrayBinding{self, window};
+            empty = nullptr;
+            break;
+        }
+        if (!empty && !b.object) empty = &b;
+    }
+    if (empty && msg != WM_NCDESTROY) *empty = {self, window};
+    NoteShortcut(msg, wp, lp);
+    return nativeSecondaryProc(self, window, msg, wp, lp);
+}
+
+LRESULT WINAPI TrayMessage(void* self, HWND window, UINT msg, WPARAM wp,
+                           LPARAM lp, bool* handled) {
+    NoteShortcut(msg, wp, lp);
+    return nativeTrayProc(self, window, msg, wp, lp, handled);
+}
+
+HRESULT WINAPI OpeningStart(void* self, int method, int flags) {
+    POINT p;
+    if (GetCursorPos(&p)) {
+        startDisplay = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        startUntil = GetTickCount64() + 450;
+    }
+    return nativeStart(self, method, flags);
+}
+
+bool TaskbarShortcutDown() {
+    auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    if (down(VK_CONTROL) && down(VK_ESCAPE)) return true;
+    if (!down(VK_LWIN) && !down(VK_RWIN)) return false;
+    for (int key : {'T', 'B', 'A', 'N', 'S', 'W', 'X', 'K', 'V', ' '})
+        if (down(key)) return true;
+    return false;
+}
+
+bool PermitRequest(HWND bar, bool primary) {
+    if (!manualReveal.load() || !bar) return true;
+    const auto display = primary
+        ? MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)
+        : static_cast<HMONITOR>(GetPropW(bar, L"TaskbarMonitor"));
+    MONITORINFO info{sizeof(info)};
+    POINT cursor;
+    RECT bounds;
+    if (!display || !GetMonitorInfo(display, &info) ||
+        !GetWindowRect(bar, &bounds) || !GetCursorPos(&cursor)) return true;
+    return AllowReveal(display, AtBar(cursor, bounds, info.rcMonitor),
+                       TaskbarShortcutDown(), GetTickCount64());
+}
+
+void WINAPI RevealPrimary(void* self, int flags, int reason) {
+    if (PermitRequest(FindWindow(L"Shell_TrayWnd", nullptr), true))
+        nativePrimary(self, flags, reason);
+}
+
+void WINAPI RevealSecondary(void* self, int flags, int reason) {
+    if (PermitRequest(SecondaryWindow(self), false))
+        nativeSecondary(self, flags, reason);
+}
+
+void InstallRevealFilter() {
+    taskbarModule = LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    shellModule = LoadLibraryExW(L"twinui.pcshell.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!taskbarModule || !shellModule) return;
+    WindhawkUtils::SYMBOL_HOOK start[] = {
+        {{L"public: virtual long __cdecl XamlLauncher::ShowStartView(enum IMMERSIVELAUNCHERSHOWMETHOD,enum IMMERSIVELAUNCHERSHOWFLAGS)"},
+         &nativeStart, OpeningStart},
+    };
+    if (!WindhawkUtils::HookSymbols(shellModule, start, ARRAYSIZE(start))) return;
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {{L"public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *)"},
+         &nativeTrayProc, TrayMessage, true},
+        {{L"private: virtual __int64 __cdecl CSecondaryTray::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64)"},
+         &nativeSecondaryProc, SecondaryMessage},
+        {{L"public: virtual void __cdecl TrayUI::Unhide(enum TrayCommon::TrayUnhideFlags,enum TrayCommon::UnhideRequest)"},
+         &nativePrimary, RevealPrimary},
+        {{L"private: void __cdecl CSecondaryTray::_Unhide(enum TrayCommon::TrayUnhideFlags,enum TrayCommon::UnhideRequest)"},
+         &nativeSecondary, RevealSecondary},
+    };
+    if (!WindhawkUtils::HookSymbols(taskbarModule, hooks, ARRAYSIZE(hooks)))
+        Wh_Log(L"Taskbar reveal filter unavailable on this Windows build");
+}
+#endif
+
 HANDLE worker;
 HANDLE stopEvent;
 
@@ -221,8 +383,11 @@ struct FolderLaunch {
     DWORD returned{};
 
     void Foreground(HWND hwnd, DWORD pid, DWORD time, bool primaryTray,
-                    bool onTaskbar, bool isFolder) {
-        if (!hwnd) return;
+                    bool onTaskbar, bool isFolder, bool shellOverlay = false) {
+        // Start and Search can take focus before the taskbar click, or
+        // briefly between the click and the folder. Neither is an app to
+        // reactivate, and neither should replace the app we remembered.
+        if (!hwnd || shellOverlay) return;
         if (primaryTray && onTaskbar && previous) {
             tray = hwnd;
             folder = nullptr;
@@ -253,6 +418,30 @@ bool HasClass(HWND hwnd, PCWSTR wanted) {
     return hwnd && GetClassName(hwnd, name, ARRAYSIZE(name)) && !lstrcmpi(name, wanted);
 }
 
+bool IsSearchOrStartHost(PCWSTR path) {
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    PCWSTR name = slash ? slash + 1 : path;
+    return !lstrcmpi(name, L"SearchHost.exe") ||
+           !lstrcmpi(name, L"SearchApp.exe") ||
+           !lstrcmpi(name, L"StartMenuExperienceHost.exe");
+}
+
+bool IsShellOverlay(HWND hwnd, DWORD pid) {
+    if (pid == GetCurrentProcessId())
+        return HasClass(hwnd, L"ApplicationManager_DesktopShellWindow") ||
+               HasClass(hwnd, L"XamlExplorerHostIslandWindow");
+    // Ordinary UWP apps share this class. Only ignore the shell hosts.
+    if (!HasClass(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[MAX_PATH];
+    DWORD length = ARRAYSIZE(path);
+    bool overlay = QueryFullProcessImageNameW(process, 0, path, &length) &&
+                   IsSearchOrStartHost(path);
+    CloseHandle(process);
+    return overlay;
+}
+
 bool OnTaskbar(HWND primary, HWND hit) {
     return hit && (hit == primary || HasClass(hit, L"Shell_SecondaryTrayWnd"));
 }
@@ -268,7 +457,28 @@ void CALLBACK TrackFocus(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWO
     bool primary = HasClass(hwnd, L"Shell_TrayWnd");
     launch.Foreground(hwnd, pid, time, primary,
                       primary && OnTaskbar(hwnd, PointerRoot()),
-                      HasClass(hwnd, L"CabinetWClass"));
+                      HasClass(hwnd, L"CabinetWClass"), IsShellOverlay(hwnd, pid));
+}
+
+// An app can be a valid focus target even if it has no standard caption
+// and wouldn't qualify for automatic placement (e.g. a frameless editor).
+bool CanRestoreFocus(HWND hwnd, DWORD expectedPid) {
+    DWORD pid;
+    if (!GetWindowThreadProcessId(hwnd, &pid) || pid != expectedPid ||
+        !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        IsHungAppWindow(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd)
+        return false;
+    if (hwnd == GetShellWindow()) return true;
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || GetWindow(hwnd, GW_OWNER))
+        return false;
+    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    if (!(ex & WS_EX_APPWINDOW) && !(style & (WS_CAPTION | WS_THICKFRAME)))
+        return false;
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+           !cloaked && !HasClass(hwnd, L"Shell_TrayWnd") &&
+           !HasClass(hwnd, L"Shell_SecondaryTrayWnd") && !IsShellOverlay(hwnd, pid);
 }
 
 void FolderDestroyed(HWND hwnd, DWORD time) {
@@ -283,11 +493,7 @@ void FolderDestroyed(HWND hwnd, DWORD time) {
         GetTickCount() - time > 500 || GetForegroundWindow() != closed.tray)
         return;
 
-    DWORD pid;
-    if (!GetWindowThreadProcessId(closed.previous, &pid) || pid != closed.previousPid ||
-        !IsWindowEnabled(closed.previous) ||
-        (!AppWindow(closed.previous) && closed.previous != GetShellWindow()) ||
-        IsHungAppWindow(closed.previous)) return;
+    if (!CanRestoreFocus(closed.previous, closed.previousPid)) return;
     APPBARDATA bar{sizeof(bar)};
     if (!(SHAppBarMessage(ABM_GETSTATE, &bar) & ABS_AUTOHIDE)) return;
 
@@ -299,6 +505,7 @@ void FolderDestroyed(HWND hwnd, DWORD time) {
         gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
         (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)))
         return;
+    DWORD pid;
     if (GetForegroundWindow() == closed.tray &&
         GetWindowThreadProcessId(closed.previous, &pid) && pid == closed.previousPid)
         SetForegroundWindow(closed.previous);
@@ -428,6 +635,7 @@ DWORD WINAPI Watch(void*) {
 void Wh_ModSettingsChanged() {
     autoMaximize = Wh_GetIntSetting(L"autoMaximize") != 0;
     quietStartup = Wh_GetIntSetting(L"quietStartup") != 0;
+    manualReveal = Wh_GetIntSetting(L"manualReveal") != 0;
 }
 
 BOOL Wh_ModInit() {
@@ -439,13 +647,23 @@ BOOL Wh_ModInit() {
     stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent) return FALSE;
     worker = CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr);
-    if (!worker) CloseHandle(stopEvent);
-    return worker != nullptr;
+    if (!worker) {
+        CloseHandle(stopEvent);
+        return FALSE;
+    }
+#ifdef WH_MOD
+    InstallRevealFilter();
+#endif
+    return TRUE;
 }
 
 void Wh_ModUninit() {
     SetEvent(stopEvent);
     WaitForSingleObject(worker, INFINITE);
+#ifdef WH_MOD
+    if (shellModule) FreeLibrary(shellModule);
+    if (taskbarModule) FreeLibrary(taskbarModule);
+#endif
     CloseHandle(worker);
     CloseHandle(stopEvent);
 }
