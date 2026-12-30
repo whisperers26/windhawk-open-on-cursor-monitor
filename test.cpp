@@ -33,9 +33,19 @@ static BOOL TestPointer(POINT* pt) {
     return TRUE;
 }
 #define GetCursorPos TestPointer
-static std::atomic<PCWSTR> trayImage;
+static std::atomic<PCWSTR> simulatedImage;
+// Keep real test titles empty so installed watchers skip these windows.
+static std::atomic<PCWSTR> simulatedTitle;
+static int TestTitle(HWND hwnd, LPWSTR text, int count) {
+    if (auto title = simulatedTitle.load()) {
+        lstrcpynW(text, title, count);
+        return lstrlenW(text);
+    }
+    return GetWindowTextW(hwnd, text, count);
+}
+#define GetWindowTextW TestTitle
 static BOOL TestProcessPath(HANDLE process, DWORD flags, LPWSTR path, PDWORD length) {
-    auto image = trayImage.load();
+    auto image = simulatedImage.load();
     if (image && GetProcessId(process) == GetCurrentProcessId()) {
         DWORD size = lstrlenW(image);
         if (*length <= size) return FALSE;
@@ -72,6 +82,7 @@ static HWND pointerHit;
 #undef SHAppBarMessage
 #undef WindowFromPoint
 #undef QueryFullProcessImageNameW
+#undef GetWindowTextW
 #undef GetCursorPos
 #undef SetWinEventHook
 
@@ -261,6 +272,26 @@ int main() {
     DestroyWindow(fakeTray);
     if (!Wh_ModInit()) return 3;
     Pump(150);
+    wc.lpszClassName = L"Window Class";
+    RegisterClass(&wc);
+    simulatedImage = L"C:\\Apps\\Be Native.exe";
+    simulatedTitle = L"Translate";
+    auto popup = open(SW_SHOWNOACTIVATE, WS_EX_APPWINDOW | WS_EX_WINDOWEDGE |
+                      WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    Check(screen(popup) == src && !IsZoomed(popup), "Be Native translation keeps its own placement");
+    ShowWindow(popup, SW_HIDE);
+    Pump(600);
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(popup) == src && !IsZoomed(popup), "reopened translation stays put");
+    simulatedTitle = L"Settings";
+    Check(InspectWindow(popup) == WindowState::Ready, "Be Native settings remain eligible");
+    simulatedTitle = L"Translate";
+    simulatedImage = nullptr;
+    Check(InspectWindow(popup) == WindowState::Ready, "unrelated Translate window remains eligible");
+    simulatedTitle = nullptr;
+    DestroyWindow(popup);
+    wc.lpszClassName = L"CursorPlacementTest";
     auto h = open(SW_SHOWNORMAL);
     Check(screen(h) == dest && IsZoomed(h), "default maximizes on pointer display");
     Check(stops == 1 && stopped == h, "only the new window gets a startup flash stop");
@@ -353,9 +384,8 @@ int main() {
     ShowWindow(h, SW_SHOWNOACTIVATE);
     Pump();
     Check(screen(h) == dest && !IsZoomed(h), "ChatGPT frame moves with maximize off");
-    trayImage = L"C:\\Apps\\ChatGPT.exe";
     ShowWindow(h, SW_HIDE);
-    Pump(150);
+    Pump(600);
     pointerMoved = true;
     ShowWindow(h, SW_SHOWNOACTIVATE);
     Pump();
@@ -366,7 +396,6 @@ int main() {
     ShowWindow(h, SW_SHOWNOACTIVATE);
     Pump();
     Check(screen(h) == src, "ChatGPT minimize and restore stays put");
-    trayImage = nullptr;
     SetWindowLongPtr(h, GWL_STYLE, chatFrame | WS_VISIBLE | WS_POPUP);
     Check(InspectWindow(h) == WindowState::Ignore, "captionless popup ignored");
     SetWindowLongPtr(h, GWL_STYLE, (chatFrame | WS_VISIBLE) & ~WS_MINIMIZEBOX);
@@ -379,11 +408,15 @@ int main() {
     pointerMoved = true;
     ShowWindow(h, SW_SHOWNOACTIVATE);
     Pump();
-    Check(screen(h) == dest, "other Electron windows stay on their existing display");
-    trayImage = L"C:\\Program Files\\UGREEN NAS\\UGREEN NAS.exe";
-    for (bool onSource : {true, false}) {
+    Check(screen(h) == dest, "brief Electron hide keeps its existing display");
+    ShowWindow(h, SW_HIDE);
+    Pump(600);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == src, "Slack-style frame follows the pointer after a sustained hide");
+    for (bool onSource : {false, true, false}) {
         ShowWindow(h, SW_HIDE);
-        Pump(150);
+        Pump(600);
         pointerMoved = onSource;
         ShowWindow(h, SW_SHOWNOACTIVATE);
         Pump();
@@ -398,8 +431,16 @@ int main() {
     Check(screen(h) == dest, "UGREEN minimize and restore stays put");
     pointerMoved = false;
     DestroyWindow(h);
-    trayImage = nullptr;
     wc.lpszClassName = L"CursorPlacementTest";
+    h = open(SW_SHOWNOACTIVATE);
+    ShowWindow(h, SW_HIDE);
+    Pump(600);
+    pointerMoved = true;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == src, "non-Electron main window follows pointer on reopen");
+    DestroyWindow(h);
+    pointerMoved = false;
     h = open(SW_SHOWNOACTIVATE, 0, starting, 950);
     finishStartup(h);
     Pump();

@@ -32,7 +32,9 @@ The first placement check runs after about 100 ms. If a captioned window is stil
 
 ChatGPT's custom title bar is supported. The mod accepts captionless, non-popup app windows with a resizable frame and both minimize and maximize controls.
 
-Reopening ChatGPT or UGREEN NAS from the tray uses the current pointer display even when the app reuses its main window. Restoring a minimized window or switching between open apps leaves the window in place.
+When a standalone, resizable main window with minimize and maximize controls stays hidden for at least 500 ms, the mod checks the pointer again on reopen. This handles apps such as Slack, ChatGPT and UGREEN NAS without a list of executables. A long hide for another reason can also trigger placement. Brief hides, ordinary minimize and restore, and switching between open apps leave the window in place.
+
+Be Native places its own translation popup beside the selection. The mod skips its `Translate` window on both first appearance and reopening, leaving other Be Native windows eligible.
 
 There can be a brief flash on the original display while an app starts. An app can still override its own position later. Windows can deny placement for elevated apps such as the Windhawk editor. Borderless, untitled and custom windows may be skipped. Disabling the mod stops future moves and leaves open windows where they are.
 

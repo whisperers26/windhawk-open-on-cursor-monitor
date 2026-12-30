@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.2.2
+// @version         1.2.3
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -23,7 +23,8 @@ If the app takes time to add its frame or title, the mod checks for up to
 three seconds and keeps the display from the first appearance. Dragging
 the window cancels placement.
 
-Reopening ChatGPT or UGREEN NAS from the tray uses the current pointer display.
+Reopening a resizable main window hidden for at least 500 ms uses the
+current pointer display. Be Native controls its own Translate popup.
 Switching apps, restoring minimized windows and opening tabs leave them
 in place. Owned dialogs and tool windows are ignored.
 
@@ -62,6 +63,7 @@ Turn this off to retain Windows' usual focus handling and startup alerts.
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #ifdef WH_MOD
@@ -123,6 +125,19 @@ bool HasAppFrame(LONG_PTR style, LONG_PTR ex) {
            (style & resizableFrame) == resizableFrame;
 }
 
+bool ProcessPathMatches(DWORD pid, bool (*matches)(PCWSTR));
+
+bool IsTranslationPopup(HWND hwnd, DWORD pid) {
+    // Be Native positions this window beside the selection, even though
+    // it advertises a complete app frame. Leave its settings window alone.
+    if (!ProcessPathMatches(pid, [](PCWSTR path) {
+            const auto slash = wcsrchr(path, L'\\');
+            return lstrcmpi(slash ? slash + 1 : path, L"Be Native.exe") == 0;
+        })) return false;
+    wchar_t title[32];
+    return GetWindowTextW(hwnd, title, ARRAYSIZE(title)) && !lstrcmpW(title, L"Translate");
+}
+
 WindowState InspectWindow(HWND hwnd) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
         GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER))
@@ -148,6 +163,8 @@ WindowState InspectWindow(HWND hwnd) {
     // when running inside Explorer. Avoid blocking the watcher on its host.
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
+    if (!lstrcmpW(name, L"Window Class") && IsTranslationPopup(hwnd, pid))
+        return WindowState::Ignore;
     if (pid != GetCurrentProcessId() && !GetWindowTextLength(hwnd))
         return WindowState::Initializing;
     return WindowState::Ready;
@@ -383,6 +400,7 @@ struct Pending {
     DWORD shownAt;
     SizeCheck check{};
     enum Phase { FirstCheck, Initializing, FollowUp } phase = FirstCheck;
+    std::optional<DWORD> hiddenAt;
 };
 
 // Only the event thread accesses this state. A null monitor marks a window
@@ -391,6 +409,7 @@ std::unordered_map<HWND, Pending> seen;
 UINT_PTR timer;
 constexpr UINT settleMs = 100;
 constexpr DWORD startupLimitMs = 3000;
+constexpr DWORD reopenDelayMs = 500;
 
 // A click on any taskbar can make the primary Shell_TrayWnd briefly take
 // focus. Windows can select it again after the folder closes. Track only
@@ -466,20 +485,17 @@ bool IsShellOverlay(HWND hwnd, DWORD pid) {
            ProcessPathMatches(pid, IsSearchOrStartHost);
 }
 
-// Only re-arm known tray apps when they hide their main window.
-bool IsTrayMainWindow(HWND hwnd) {
+// A sustained hide of a standalone main frame is our tray heuristic.
+bool IsReopenCandidate(HWND hwnd) {
     const auto style = GetWindowLongPtr(hwnd, GWL_STYLE);
-    if (IsWindowVisible(hwnd) || IsIconic(hwnd) ||
-        (style & resizableFrame) != resizableFrame ||
-        !HasAppFrame(style, GetWindowLongPtr(hwnd, GWL_EXSTYLE)) ||
-        !HasClass(hwnd, L"Chrome_WidgetWin_1") || GetWindow(hwnd, GW_OWNER))
-        return false;
-    DWORD pid;
-    return GetWindowThreadProcessId(hwnd, &pid) && ProcessPathMatches(pid, [](PCWSTR path) {
-        const wchar_t* slash = wcsrchr(path, L'\\');
-        const auto name = slash ? slash + 1 : path;
-        return !lstrcmpi(name, L"UGREEN NAS.exe") || !lstrcmpi(name, L"ChatGPT.exe");
-    });
+    const auto ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    DWORD cloaked = 0;
+    return !(style & (WS_CHILD | WS_POPUP)) &&
+           !(ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
+           (style & resizableFrame) == resizableFrame && HasAppFrame(style, ex) &&
+           !GetWindow(hwnd, GW_OWNER) && !IsIconic(hwnd) &&
+           SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+           !cloaked;
 }
 
 bool OnTaskbar(HWND primary, HWND hit) {
@@ -569,10 +585,11 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
         if (event == EVENT_OBJECT_HIDE && it->second.monitor &&
             it->second.phase == Pending::Initializing) return;
         it->second.monitor = nullptr;
-        // Treat the next tray open as a fresh launch. Ordinary hides and
-        // minimizes must keep the window on the user's chosen display.
-        if (event == EVENT_OBJECT_HIDE && IsTrayMainWindow(hwnd))
-            seen.erase(hwnd);
+        it->second.hiddenAt.reset();
+        if (event == EVENT_OBJECT_HIDE && !IsWindowVisible(hwnd) && IsReopenCandidate(hwnd)) {
+            if (auto current = seen.find(hwnd); current != seen.end())
+                current->second.hiddenAt = eventTime;
+        }
         return;
     }
     if (event == EVENT_OBJECT_DESTROY) {
@@ -580,8 +597,14 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
         FolderDestroyed(hwnd, eventTime);
         return;
     }
-    if (seen.contains(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd ||
-        GetWindow(hwnd, GW_OWNER)) return;
+    if (auto it = seen.find(hwnd); it != seen.end()) {
+        auto hidden = it->second.hiddenAt;
+        it->second.hiddenAt.reset();
+        if (!hidden || eventTime - *hidden < reopenDelayMs || !IsReopenCandidate(hwnd))
+            return;
+        seen.erase(hwnd);
+    }
+    if (GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER)) return;
 
     POINT point;
     DWORD pid;
