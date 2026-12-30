@@ -40,7 +40,8 @@ static UINT_PTR TestBar(DWORD, APPBARDATA*) { return autoHide ? ABS_AUTOHIDE : 0
 #define SetForegroundWindow TestActivate
 #define GetGUIThreadInfo TestGui
 #define SHAppBarMessage TestBar
-#define WindowFromPoint(pt) foreground
+static HWND pointerHit;
+#define WindowFromPoint(pt) pointerHit
 #define FlashWindowEx ObserveFlash
 #define SetWinEventHook TestHook
 #define GetShellWindow() nullptr
@@ -87,10 +88,16 @@ static void TestFolderClose() {
     closing.Foreground(other, 11, 4350, false, false, false);
     Check(!closing.Closed(folder, 4406), "focus changed during close");
     auto primary = initial;
-    primary.Foreground(tray, 20, 1000, true, false, false);
-    primary.Foreground(folder, 20, 1031, false, false, true);
-    primary.Foreground(tray, 20, 4344, true, false, false);
-    Check(!primary.Closed(folder, 4406), "primary taskbar launches ignored");
+    primary.Foreground(tray, 20, 1000, true, OnTaskbar(tray, tray), false);
+    primary.Foreground(folder, 20, 1110, false, false, true);
+    primary.Foreground(tray, 20, 4735, true, false, false);
+    Check(primary.Closed(folder, 4782) && primary.previous == app &&
+          primary.previousPid == 10, "primary Explorer close remembers the original app");
+    auto keyboard = initial;
+    keyboard.Foreground(tray, 20, 1000, true, false, false);
+    keyboard.Foreground(folder, 20, 1031, false, false, true);
+    keyboard.Foreground(tray, 20, 4344, true, false, false);
+    Check(!keyboard.Closed(folder, 4406), "taskbar focus without a pointer hit is ignored");
     active.Foreground(tray, 20, 4344, true, true, false);
     Check(!active.Closed(folder, 4406), "intentional second taskbar click ignored");
 }
@@ -150,6 +157,7 @@ int main() {
     auto existing = open(SW_SHOWNORMAL);
     HWND fakeTray = open(SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
     foreground = focusInfo.hwndActive = fakeTray;
+    pointerHit = existing;
     auto exerciseClose = [&]() {
         HWND folder = reinterpret_cast<HWND>(1);
         DWORD now = GetTickCount();
@@ -159,6 +167,9 @@ int main() {
         return requested;
     };
     Check(exerciseClose() == existing, "close requests focus for the previous app");
+    pointerHit = fakeTray;
+    Check(!exerciseClose(), "pointer still over main taskbar leaves it active");
+    pointerHit = existing;
     focusInfo.hwndMenuOwner = existing;
     Check(!exerciseClose(), "menu keeps focus");
     focusInfo.hwndMenuOwner = nullptr;

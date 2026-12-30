@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.1.1
+// @version         1.1.2
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -24,8 +24,8 @@ to an existing window or opening a tab does not trigger a move.
 
 Prevent startup taskbar flashes is on by default. It clears the first
 attention request of a new background window once, shortly after launch.
-It also returns focus to the preceding app if closing File Explorer from
-a secondary display leaves the primary auto-hidden taskbar focused.
+It also returns focus to the preceding app if closing File Explorer launched
+from any taskbar leaves the primary auto-hidden taskbar focused.
 Turn this off to retain Windows' usual focus handling and startup alerts.
 */
 // ==/WindhawkModReadme==
@@ -209,7 +209,7 @@ std::unordered_map<HWND, Pending> seen;
 UINT_PTR timer;
 constexpr UINT settleMs = 100;
 
-// On a secondary taskbar click the primary Shell_TrayWnd briefly takes
+// A click on any taskbar can make the primary Shell_TrayWnd briefly take
 // focus. Windows can select it again after the folder closes. Track only
 // that transition, never an arbitrary focus change or minimize.
 struct FolderLaunch {
@@ -221,9 +221,9 @@ struct FolderLaunch {
     DWORD returned{};
 
     void Foreground(HWND hwnd, DWORD pid, DWORD time, bool primaryTray,
-                    bool onSecondaryBar, bool isFolder) {
+                    bool onTaskbar, bool isFolder) {
         if (!hwnd) return;
-        if (primaryTray && onSecondaryBar && previous) {
+        if (primaryTray && onTaskbar && previous) {
             tray = hwnd;
             folder = nullptr;
             launched = time;
@@ -253,6 +253,10 @@ bool HasClass(HWND hwnd, PCWSTR wanted) {
     return hwnd && GetClassName(hwnd, name, ARRAYSIZE(name)) && !lstrcmpi(name, wanted);
 }
 
+bool OnTaskbar(HWND primary, HWND hit) {
+    return hit && (hit == primary || HasClass(hit, L"Shell_SecondaryTrayWnd"));
+}
+
 HWND PointerRoot() {
     POINT p;
     return GetCursorPos(&p) ? GetAncestor(WindowFromPoint(p), GA_ROOT) : nullptr;
@@ -263,7 +267,7 @@ void CALLBACK TrackFocus(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWO
     if (!GetWindowThreadProcessId(hwnd, &pid)) return;
     bool primary = HasClass(hwnd, L"Shell_TrayWnd");
     launch.Foreground(hwnd, pid, time, primary,
-                      primary && HasClass(PointerRoot(), L"Shell_SecondaryTrayWnd"),
+                      primary && OnTaskbar(hwnd, PointerRoot()),
                       HasClass(hwnd, L"CabinetWClass"));
 }
 
@@ -290,7 +294,7 @@ void FolderDestroyed(HWND hwnd, DWORD time) {
     // Leave keyboard navigation, menus and intentional taskbar clicks alone.
     GUITHREADINFO gui{sizeof(gui)};
     HWND hit = PointerRoot();
-    if (!hit || HasClass(hit, L"Shell_TrayWnd") || HasClass(hit, L"Shell_SecondaryTrayWnd") ||
+    if (!hit || OnTaskbar(closed.tray, hit) ||
         !GetGUIThreadInfo(0, &gui) || gui.hwndActive != closed.tray ||
         gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
         (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)))
