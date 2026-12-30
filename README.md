@@ -30,7 +30,9 @@ The mod scales restored bounds for the destination DPI and fits oversized resiza
 
 The first placement check runs after about 100 ms. If a captioned window is still missing its frame controls or title, the mod checks again for up to three seconds from the initial appearance. The target stays on the original pointer display, even if the app briefly hides its startup window during these retries. Dragging cancels the pending move.
 
-UGREEN NAS reuses its main window when closed to the tray. Reopening it from the tray uses the current pointer display. Restoring a minimized window or switching between open apps leaves the window in place.
+ChatGPT's custom title bar is supported. The mod accepts captionless, non-popup app windows with a resizable frame and both minimize and maximize controls.
+
+Reopening ChatGPT or UGREEN NAS from the tray uses the current pointer display even when the app reuses its main window. Restoring a minimized window or switching between open apps leaves the window in place.
 
 There can be a brief flash on the original display while an app starts. An app can still override its own position later. Windows can deny placement for elevated apps such as the Windhawk editor. Borderless, untitled and custom windows may be skipped. Disabling the mod stops future moves and leaves open windows where they are.
 

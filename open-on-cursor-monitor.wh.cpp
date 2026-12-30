@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.2.1
+// @version         1.2.2
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -23,7 +23,7 @@ If the app takes time to add its frame or title, the mod checks for up to
 three seconds and keeps the display from the first appearance. Dragging
 the window cancels placement.
 
-Reopening UGREEN NAS from the tray uses the current pointer display.
+Reopening ChatGPT or UGREEN NAS from the tray uses the current pointer display.
 Switching apps, restoring minimized windows and opening tabs leave them
 in place. Owned dialogs and tool windows are ignored.
 
@@ -114,6 +114,15 @@ RECT FitWindow(RECT rect, const Display& from, const Display& to, bool resizable
 namespace {
 enum class WindowState { Ignore, Initializing, Ready };
 
+constexpr DWORD resizableFrame = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+
+bool HasAppFrame(LONG_PTR style, LONG_PTR ex) {
+    if ((style & WS_CAPTION) == WS_CAPTION) return true;
+    // ChatGPT draws its own caption. Keep auxiliary popups excluded.
+    return (ex & WS_EX_APPWINDOW) && !(style & WS_POPUP) &&
+           (style & resizableFrame) == resizableFrame;
+}
+
 WindowState InspectWindow(HWND hwnd) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
         GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER))
@@ -121,7 +130,7 @@ WindowState InspectWindow(HWND hwnd) {
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
     LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
     if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
-        (style & WS_CAPTION) != WS_CAPTION)
+        !HasAppFrame(style, ex))
         return WindowState::Ignore;
 
     wchar_t name[128];
@@ -457,18 +466,19 @@ bool IsShellOverlay(HWND hwnd, DWORD pid) {
            ProcessPathMatches(pid, IsSearchOrStartHost);
 }
 
-// UGREEN NAS keeps its main HWND when closed to the tray. Its auxiliary
-// window lacks the resizable frame and the minimize/maximize buttons.
-bool IsUgreenTrayWindow(HWND hwnd) {
-    constexpr DWORD mainStyle = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+// Only re-arm known tray apps when they hide their main window.
+bool IsTrayMainWindow(HWND hwnd) {
+    const auto style = GetWindowLongPtr(hwnd, GWL_STYLE);
     if (IsWindowVisible(hwnd) || IsIconic(hwnd) ||
-        (GetWindowLongPtr(hwnd, GWL_STYLE) & mainStyle) != mainStyle ||
+        (style & resizableFrame) != resizableFrame ||
+        !HasAppFrame(style, GetWindowLongPtr(hwnd, GWL_EXSTYLE)) ||
         !HasClass(hwnd, L"Chrome_WidgetWin_1") || GetWindow(hwnd, GW_OWNER))
         return false;
     DWORD pid;
     return GetWindowThreadProcessId(hwnd, &pid) && ProcessPathMatches(pid, [](PCWSTR path) {
         const wchar_t* slash = wcsrchr(path, L'\\');
-        return lstrcmpi(slash ? slash + 1 : path, L"UGREEN NAS.exe") == 0;
+        const auto name = slash ? slash + 1 : path;
+        return !lstrcmpi(name, L"UGREEN NAS.exe") || !lstrcmpi(name, L"ChatGPT.exe");
     });
 }
 
@@ -561,7 +571,7 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
         it->second.monitor = nullptr;
         // Treat the next tray open as a fresh launch. Ordinary hides and
         // minimizes must keep the window on the user's chosen display.
-        if (event == EVENT_OBJECT_HIDE && IsUgreenTrayWindow(hwnd))
+        if (event == EVENT_OBJECT_HIDE && IsTrayMainWindow(hwnd))
             seen.erase(hwnd);
         return;
     }

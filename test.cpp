@@ -33,13 +33,14 @@ static BOOL TestPointer(POINT* pt) {
     return TRUE;
 }
 #define GetCursorPos TestPointer
-static std::atomic<bool> emulateUgreen;
+static std::atomic<PCWSTR> trayImage;
 static BOOL TestProcessPath(HANDLE process, DWORD flags, LPWSTR path, PDWORD length) {
-    if (emulateUgreen && GetProcessId(process) == GetCurrentProcessId()) {
-        constexpr wchar_t image[] = L"C:\\Program Files\\UGREEN NAS\\UGREEN NAS.exe";
-        if (*length < ARRAYSIZE(image)) return FALSE;
+    auto image = trayImage.load();
+    if (image && GetProcessId(process) == GetCurrentProcessId()) {
+        DWORD size = lstrlenW(image);
+        if (*length <= size) return FALSE;
         lstrcpyW(path, image);
-        *length = ARRAYSIZE(image) - 1;
+        *length = size;
         return TRUE;
     }
     return QueryFullProcessImageNameW(process, flags, path, length);
@@ -343,6 +344,34 @@ int main() {
     DestroyWindow(h);
     wc.lpszClassName = L"Chrome_WidgetWin_1";
     RegisterClass(&wc);
+    // Windows adds WS_CAPTION at creation for non-popup windows. Strip
+    // it before showing the window to match ChatGPT's custom frame.
+    constexpr DWORD chatFrame = WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+                                WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    h = open(SW_HIDE, WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_NOREDIRECTIONBITMAP);
+    SetWindowLongPtr(h, GWL_STYLE, chatFrame);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == dest && !IsZoomed(h), "ChatGPT frame moves with maximize off");
+    trayImage = L"C:\\Apps\\ChatGPT.exe";
+    ShowWindow(h, SW_HIDE);
+    Pump(150);
+    pointerMoved = true;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == src, "ChatGPT tray reopen samples the current pointer");
+    ShowWindow(h, SW_SHOWMINNOACTIVE);
+    Pump(150);
+    pointerMoved = false;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == src, "ChatGPT minimize and restore stays put");
+    trayImage = nullptr;
+    SetWindowLongPtr(h, GWL_STYLE, chatFrame | WS_VISIBLE | WS_POPUP);
+    Check(InspectWindow(h) == WindowState::Ignore, "captionless popup ignored");
+    SetWindowLongPtr(h, GWL_STYLE, (chatFrame | WS_VISIBLE) & ~WS_MINIMIZEBOX);
+    Check(InspectWindow(h) == WindowState::Ignore, "incomplete captionless frame ignored");
+    DestroyWindow(h);
     constexpr DWORD resizable = starting | WS_THICKFRAME | WS_MAXIMIZEBOX;
     h = open(SW_SHOWNOACTIVATE, 0, resizable);
     ShowWindow(h, SW_HIDE);
@@ -351,7 +380,7 @@ int main() {
     ShowWindow(h, SW_SHOWNOACTIVATE);
     Pump();
     Check(screen(h) == dest, "other Electron windows stay on their existing display");
-    emulateUgreen = true;
+    trayImage = L"C:\\Program Files\\UGREEN NAS\\UGREEN NAS.exe";
     for (bool onSource : {true, false}) {
         ShowWindow(h, SW_HIDE);
         Pump(150);
@@ -369,7 +398,7 @@ int main() {
     Check(screen(h) == dest, "UGREEN minimize and restore stays put");
     pointerMoved = false;
     DestroyWindow(h);
-    emulateUgreen = false;
+    trayImage = nullptr;
     wc.lpszClassName = L"CursorPlacementTest";
     h = open(SW_SHOWNOACTIVATE, 0, starting, 950);
     finishStartup(h);
