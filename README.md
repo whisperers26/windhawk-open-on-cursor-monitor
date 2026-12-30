@@ -9,6 +9,8 @@ A Windows 11 x64 [Windhawk](https://windhawk.net/) mod that moves new app window
 3. Replace the sample code with the copied source. Select **Compile Mod** and return to Home after compilation succeeds.
 4. Under **Open on Cursor Monitor → Details → Settings**, choose whether to **Auto-maximize** and save any change. Disable other automatic window placement rules while testing.
 
+To update a local copy, open **Details → Edit**, replace the entire source, compile, and make sure the mod is enabled. If you use the standalone tests, disable the installed copy first so it won't process the same windows.
+
 To try it with VS Code, put your pointer on another display and press **Ctrl+Shift+N** in VS Code. Opening a new tab or activating an existing window leaves it in place.
 
 ## Behavior
@@ -18,13 +20,15 @@ To try it with VS Code, put your pointer on another display and press **Ctrl+Shi
 | On (default) | Maximizes windows that support it. Fixed-size windows move without maximizing. |
 | Off | Keeps the app's launch size or maximized state. The app or Windows supplies the saved size. |
 
+**Prevent startup taskbar flashes** is enabled by default. When a new window starts in the background, Windows can briefly reveal auto-hidden taskbars on other displays. The mod clears that window's attention request once, about 300 ms after it appears. This can also clear a deliberate startup alert. It does not change global taskbar settings, suppress subsequent alerts, or control other apps' notifications. Disable this option to keep normal startup alerts.
+
 The mod scales restored bounds for the destination DPI and fits oversized resizable windows to the work area. It leaves visible windows alone when enabled and ignores owned dialogs, tool windows, minimized windows and most shell surfaces. It runs in desktop Explorer and listens for window events outside the target apps.
 
 There can be a brief flash on the original display while an app starts. Placement runs once after a short startup delay. An app can still override its own position later. Elevated, borderless, untitled and custom windows may be skipped. Disabling the mod stops future moves and leaves open windows where they are.
 
 ## Test locally
 
-With two displays and a standard Windhawk installation, run the following in PowerShell from the repository root. Keep the pointer on one display during the test. The test opens temporary windows and restricts event collection to its own process.
+With two displays and a standard Windhawk installation, run the following in PowerShell from the repository root. Disable the installed copy before testing. The test opens temporary windows and restricts event collection to its own process.
 
 ```powershell
 $compiler = Join-Path $env:ProgramFiles 'Windhawk\Compiler\bin'
@@ -34,4 +38,4 @@ $test = Join-Path $env:TEMP 'open-on-cursor-monitor-test.exe'
 if ($LASTEXITCODE -eq 0) { & $test }
 ```
 
-The tests cover mixed-DPI geometry, oversized windows, custom title bars, maximized launch and restore, fixed-size windows, tool windows, and existing windows.
+The tests cover mixed-DPI geometry, oversized windows, custom title bars, maximized launch and restore, fixed-size windows, tool windows, existing windows, alert handling, canceled actions and watcher restarts.

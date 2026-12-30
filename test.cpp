@@ -3,17 +3,39 @@
 #include <windows.h>
 #include <cstdio>
 #include <vector>
+#include <atomic>
 
 static HWINEVENTHOOK TestHook(DWORD lo, DWORD hi, HMODULE mod, WINEVENTPROC cb,
                               DWORD, DWORD tid, DWORD flags) {
     return SetWinEventHook(lo, hi, mod, cb, GetCurrentProcessId(), tid, flags);
 }
 static int setting = 1;
-static int Wh_GetIntSetting(PCWSTR) { return setting; }
+static int quiet = 1;
+static int Wh_GetIntSetting(PCWSTR key) {
+    return lstrcmpW(key, L"quietStartup") == 0 ? quiet : setting;
+}
+// Never change a real taskbar alert during the tests.
+static std::atomic<int> stops;
+static std::atomic<HWND> stopped;
+static BOOL ObserveFlash(FLASHWINFO* info) {
+    if (info->dwFlags == FLASHW_STOP) {
+        stopped = info->hwnd;
+        ++stops;
+    }
+    return FALSE;
+}
+static POINT pointer;
+static BOOL TestPointer(POINT* pt) { *pt = pointer; return TRUE; }
+#define GetCursorPos TestPointer
+#define GetForegroundWindow() nullptr
+#define FlashWindowEx ObserveFlash
 #define SetWinEventHook TestHook
 #define GetShellWindow() nullptr
 #include "open-on-cursor-monitor.wh.cpp"
 #undef GetShellWindow
+#undef FlashWindowEx
+#undef GetForegroundWindow
+#undef GetCursorPos
 #undef SetWinEventHook
 
 static int failures;
@@ -47,7 +69,6 @@ int main() {
     fit = FitWindow({0, 0, 3800, 2100}, big, small, true);
     Check(EqualRect(&fit, &small.work), "oversized window fits smaller monitor");
 
-    POINT pointer;
     GetCursorPos(&pointer);
     auto dest = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
     std::vector<HMONITOR> monitors;
@@ -63,11 +84,12 @@ int main() {
     wc.lpszClassName = L"CursorPlacementTest";
     wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     RegisterClass(&wc);
-    auto open = [&](int show, DWORD ex = 0, DWORD style = WS_OVERLAPPEDWINDOW) {
+    auto open = [&](int show, DWORD ex = 0, DWORD style = WS_OVERLAPPEDWINDOW,
+                    int wait = 400) {
         auto h = CreateWindowEx(ex, wc.lpszClassName, L"Window placement test",
                                 style, x, y, 800, 600, nullptr, nullptr, wc.hInstance, nullptr);
         ShowWindow(h, show);
-        Pump();
+        Pump(wait);
         return h;
     };
     auto screen = [](HWND h) { return MonitorFromWindow(h, MONITOR_DEFAULTTONULL); };
@@ -76,12 +98,14 @@ int main() {
     Pump(150);
     auto h = open(SW_SHOWNORMAL);
     Check(screen(h) == dest && IsZoomed(h), "default maximizes on pointer display");
+    Check(stops == 1 && stopped == h, "only the new window gets a startup flash stop");
     ShowWindow(h, SW_RESTORE);
     Pump(100);
     Check(screen(h) == dest && !IsZoomed(h), "restore stays on destination");
     DestroyWindow(h);
     h = open(SW_SHOWNORMAL, WS_EX_TOOLWINDOW);
     Check(screen(h) == src && !IsZoomed(h), "tool window ignored");
+    Check(stops == 1, "tool window and later alerts untouched");
     DestroyWindow(h);
     h = open(SW_SHOWNORMAL, 0, WS_CAPTION | WS_SYSMENU);
     Check(screen(h) == dest && !IsZoomed(h), "fixed-size window moves without maximize");
@@ -91,6 +115,24 @@ int main() {
              WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
     Check(screen(h) == dest && IsZoomed(h), "custom title bar without system menu");
     DestroyWindow(h);
+    h = open(SW_SHOWNORMAL, 0, WS_OVERLAPPEDWINDOW, 20);
+    ShowWindow(h, SW_HIDE);
+    ShowWindow(h, SW_SHOWNORMAL);
+    Pump();
+    Check(screen(h) == src && !IsZoomed(h), "rapid hide cancels pending placement");
+    DestroyWindow(h);
+    int stopCount = stops.load();
+    h = open(SW_SHOWNORMAL, 0, WS_OVERLAPPEDWINDOW, 20);
+    DestroyWindow(h);
+    Pump();
+    Check(stops == stopCount, "no late action for a closed window");
+    h = open(SW_SHOWNORMAL, 0, WS_OVERLAPPEDWINDOW, 20);
+    NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, h, OBJID_WINDOW, CHILDID_SELF);
+    Pump();
+    Check(screen(h) == src && !IsZoomed(h), "user move cancels placement");
+    DestroyWindow(h);
+    quiet = 0;
+    int before = stops.load();
     setting = 0;
     Wh_ModSettingsChanged();
     h = open(SW_SHOWNORMAL);
@@ -110,9 +152,27 @@ int main() {
     DestroyWindow(h);
     h = open(SW_SHOWMAXIMIZED);
     Check(screen(h) == dest && IsZoomed(h), "off preserves maximized launch");
+    ShowWindow(h, SW_RESTORE);
+    Pump(100);
+    GetWindowRect(h, &r);
+    Check(screen(h) == dest && !IsZoomed(h) &&
+          abs(r.right-r.left-MulDiv(800,b.dpi,a.dpi)) <= 2 &&
+          abs(r.bottom-r.top-MulDiv(600,b.dpi,a.dpi)) <= 2,
+          "maximized launch restores at the correct logical size");
     DestroyWindow(h);
     Check(screen(existing) == src && !IsZoomed(existing), "existing window untouched");
     DestroyWindow(existing);
+    Check(stops == before, "disabled flash setting leaves alerts alone");
+    h = open(SW_SHOWNORMAL, 0, WS_OVERLAPPEDWINDOW, 20);
+    Wh_ModUninit();
+    Pump(150);
+    Check(screen(h) == src, "unload cancels pending timers");
+    DestroyWindow(h);
+    Check(Wh_ModInit(), "watcher restarts cleanly");
+    Pump(120);
+    h = open(SW_SHOWNORMAL);
+    Check(screen(h) == dest, "placement works after restart");
+    DestroyWindow(h);
     Wh_ModUninit();
     return failures != 0;
 }

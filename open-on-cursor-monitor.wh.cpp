@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.0.0
+// @version         1.1.0
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -21,6 +21,10 @@ size or maximized state. Oversized windows are fitted to the work area.
 
 Existing windows, owned dialogs and tool windows are left alone. Switching
 to an existing window or opening a tab does not trigger a move.
+
+Prevent startup taskbar flashes is on by default. It clears the first
+attention request of a new background window once, shortly after launch.
+Turn this off if you rely on apps flashing their icons during startup.
 */
 // ==/WindhawkModReadme==
 
@@ -29,6 +33,9 @@ to an existing window or opening a tab does not trigger a move.
 - autoMaximize: true
   $name: Auto-maximize
   $description: Maximize new windows that support it. Turn off to keep the app's normal launch size and state.
+- quietStartup: true
+  $name: Prevent startup taskbar flashes
+  $description: Clear the initial attention request from a new background window. This can also clear deliberate startup alerts. Later alerts are unaffected.
 */
 // ==/WindhawkModSettings==
 
@@ -39,6 +46,7 @@ to an existing window or opening a tab does not trigger a move.
 #include <algorithm>
 #include <atomic>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 struct Display {
@@ -118,7 +126,7 @@ struct SizeCheck {
 
 void CorrectDoubleScaling(HWND hwnd, HMONITOR target, const SizeCheck& check) {
     if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != target ||
-        !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+        !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
     WINDOWPLACEMENT wp{sizeof(wp)};
     if (!GetWindowPlacement(hwnd, &wp)) return;
     RECT r = wp.rcNormalPosition;
@@ -133,12 +141,11 @@ void CorrectDoubleScaling(HWND hwnd, HMONITOR target, const SizeCheck& check) {
         !scaledTwice(r.bottom - r.top, wanted.bottom - wanted.top)) return;
     wp.rcNormalPosition = wanted;
     wp.flags = WPF_ASYNCWINDOWPLACEMENT;
-    wp.showCmd = SW_SHOWNOACTIVATE;
+    wp.showCmd = IsZoomed(hwnd) ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
     SetWindowPlacement(hwnd, &wp);
 }
 
 void Place(HWND hwnd, HMONITOR target, bool autoMaximize, SizeCheck& check) {
-    if (!AppWindow(hwnd)) return;
     WINDOWPLACEMENT wp{sizeof(wp)};
     if (!GetWindowPlacement(hwnd, &wp) || IsRectEmpty(&wp.rcNormalPosition)) return;
 
@@ -157,17 +164,30 @@ void Place(HWND hwnd, HMONITOR target, bool autoMaximize, SizeCheck& check) {
                                     (style & WS_THICKFRAME) != 0);
     wp.flags = WPF_ASYNCWINDOWPLACEMENT;
     wp.ptMaxPosition = {-1, -1};
-    // A maximized window ignores a changed restore rectangle until restored.
-    wp.showCmd = maximize && !wasMax ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
+    if (wasMax) {
+        // Changing only the restore rectangle leaves a maximized window on
+        // the old screen. Move its live bounds first without restoring it.
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfo(target, &mi)) return;
+        const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, to.dpi);
+        RECT bounds = mi.rcWork;
+        InflateRect(&bounds, GetSystemMetricsForDpi(SM_CXSIZEFRAME, to.dpi) + padding,
+                    GetSystemMetricsForDpi(SM_CYSIZEFRAME, to.dpi) + padding);
+        if (!SetWindowPos(hwnd, nullptr, bounds.left, bounds.top,
+                          bounds.right - bounds.left, bounds.bottom - bounds.top,
+                          SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE |
+                              SWP_NOOWNERZORDER)) return;
+    }
+    wp.showCmd = maximize ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
     if (!SetWindowPlacement(hwnd, &wp)) return;
-    if (wasMax) ShowWindowAsync(hwnd, SW_MAXIMIZE);
-    if (!maximize && from.dpi != to.dpi)
+    if (!wasMax && from.dpi != to.dpi)
         check = {wp.rcNormalPosition, from.dpi, to.dpi};
 }
 }  // namespace
 
 namespace {
 std::atomic<bool> autoMaximize{true};
+std::atomic<bool> quietStartup{true};
 HANDLE worker;
 HANDLE stopEvent;
 
@@ -175,7 +195,9 @@ struct Pending {
     DWORD pid;
     HMONITOR monitor;
     ULONGLONG due;
+    DWORD shownAt;
     SizeCheck check{};
+    bool followUp = false;
 };
 
 // Only the event thread accesses this state. A null monitor marks a window
@@ -190,13 +212,14 @@ BOOL CALLBACK Remember(HWND hwnd, LPARAM) {
 }
 
 void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
-                      LONG child, DWORD, DWORD) {
+                      LONG child, DWORD, DWORD eventTime) {
     if (!hwnd) return;
-    if (event == EVENT_SYSTEM_MOVESIZESTART) {
+    if (event != EVENT_SYSTEM_MOVESIZESTART &&
+        (object != OBJID_WINDOW || child != CHILDID_SELF)) return;
+    if (event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_OBJECT_HIDE) {
         if (auto it = seen.find(hwnd); it != seen.end()) it->second.monitor = nullptr;
         return;
     }
-    if (object != OBJID_WINDOW || child != CHILDID_SELF) return;
     if (event == EVENT_OBJECT_DESTROY) {
         seen.erase(hwnd);
         return;
@@ -208,35 +231,63 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
     DWORD pid;
     if (!GetWindowThreadProcessId(hwnd, &pid) || !GetCursorPos(&point)) return;
     auto target = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-    seen.emplace(hwnd, Pending{pid, target, GetTickCount64() + settleMs});
+    seen.emplace(hwnd, Pending{pid, target, GetTickCount64() + settleMs, eventTime});
     if (!timer) timer = SetTimer(nullptr, 0, 25, nullptr);
 }
 
 void ProcessPending() {
-    bool more = false;
+    // Window APIs can dispatch more accessibility events on this thread.
+    // Do not keep map iterators or references across those calls.
     const auto now = GetTickCount64();
-    for (auto& [hwnd, entry] : seen) {
-        if (!entry.monitor) continue;
-        if (entry.due > now) {
-            more = true;
+    std::vector<HWND> ready;
+    for (const auto& [hwnd, entry] : seen) {
+        if (entry.monitor && entry.due <= now) ready.push_back(hwnd);
+    }
+    for (HWND hwnd : ready) {
+        auto found = seen.find(hwnd);
+        if (found == seen.end() || !found->second.monitor || found->second.due > now)
+            continue;
+        auto entry = found->second;
+        auto target = entry.monitor;
+        DWORD pid;
+        // Expire delayed events after sleep or a busy shell.
+        bool eligible = GetWindowThreadProcessId(hwnd, &pid) && pid == entry.pid &&
+                        GetTickCount() - entry.shownAt <= 800 &&
+                        AppWindow(hwnd) && !IsHungAppWindow(hwnd);
+        auto current = [&]() -> Pending* {
+            auto it = seen.find(hwnd);
+            if (it == seen.end() || it->second.pid != entry.pid ||
+                it->second.shownAt != entry.shownAt || !it->second.monitor)
+                return nullptr;
+            return &it->second;
+        };
+        if (!eligible) {
+            if (auto pending = current()) pending->monitor = nullptr;
             continue;
         }
-        auto target = entry.monitor;
-        entry.monitor = nullptr;
-        DWORD pid;
-        if (!GetWindowThreadProcessId(hwnd, &pid) || pid != entry.pid) continue;
-        if (entry.check.srcDpi) {
-            CorrectDoubleScaling(hwnd, target, entry.check);
+        if (!current()) continue;
+        if (entry.followUp) {
+            if (entry.check.srcDpi)
+                CorrectDoubleScaling(hwnd, target, entry.check);
+            // Windows can start flashing the taskbar after a background
+            // launch. Stop just this window's initial request, once.
+            if (quietStartup.load() && current() && GetForegroundWindow() != hwnd) {
+                FLASHWINFO stop{sizeof(stop), hwnd, FLASHW_STOP, 0, 0};
+                FlashWindowEx(&stop);
+            }
         } else {
             Place(hwnd, target, autoMaximize.load(), entry.check);
-            if (entry.check.srcDpi) {
-                entry.monitor = target;
+            if (entry.check.srcDpi || quietStartup.load()) {
+                entry.followUp = true;
                 entry.due = now + 200;
-                more = true;
+                if (auto pending = current()) *pending = entry;
+                continue;
             }
         }
+        if (auto pending = current()) pending->monitor = nullptr;
     }
-    if (!more) {
+    if (std::none_of(seen.begin(), seen.end(),
+                     [](const auto& item) { return item.second.monitor != nullptr; })) {
         KillTimer(nullptr, timer);
         timer = 0;
     }
@@ -244,7 +295,7 @@ void ProcessPending() {
 
 DWORD WINAPI Watch(void*) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    auto windows = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+    auto windows = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
                                    nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
     auto drag = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART,
                                 nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -262,6 +313,7 @@ DWORD WINAPI Watch(void*) {
         }
     }
     if (timer) KillTimer(nullptr, timer);
+    timer = 0;
     if (drag) UnhookWinEvent(drag);
     if (windows) UnhookWinEvent(windows);
     seen.clear();
@@ -271,6 +323,7 @@ DWORD WINAPI Watch(void*) {
 
 void Wh_ModSettingsChanged() {
     autoMaximize = Wh_GetIntSetting(L"autoMaximize") != 0;
+    quietStartup = Wh_GetIntSetting(L"quietStartup") != 0;
 }
 
 BOOL Wh_ModInit() {
