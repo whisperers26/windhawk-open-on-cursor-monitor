@@ -2,13 +2,13 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.1.0
+// @version         1.1.1
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lshcore -ldwmapi
+// @compilerOptions -lshcore -ldwmapi -lshell32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -24,7 +24,9 @@ to an existing window or opening a tab does not trigger a move.
 
 Prevent startup taskbar flashes is on by default. It clears the first
 attention request of a new background window once, shortly after launch.
-Turn this off if you rely on apps flashing their icons during startup.
+It also returns focus to the preceding app if closing File Explorer from
+a secondary display leaves the primary auto-hidden taskbar focused.
+Turn this off to retain Windows' usual focus handling and startup alerts.
 */
 // ==/WindhawkModReadme==
 
@@ -35,13 +37,14 @@ Turn this off if you rely on apps flashing their icons during startup.
   $description: Maximize new windows that support it. Turn off to keep the app's normal launch size and state.
 - quietStartup: true
   $name: Prevent startup taskbar flashes
-  $description: Clear the initial attention request from a new background window. This can also clear deliberate startup alerts. Later alerts are unaffected.
+  $description: Clear initial background alerts and recover focus if closing Explorer leaves the main auto-hidden taskbar focused. Later alerts are unaffected.
 */
 // ==/WindhawkModSettings==
 
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -206,6 +209,97 @@ std::unordered_map<HWND, Pending> seen;
 UINT_PTR timer;
 constexpr UINT settleMs = 100;
 
+// On a secondary taskbar click the primary Shell_TrayWnd briefly takes
+// focus. Windows can select it again after the folder closes. Track only
+// that transition, never an arbitrary focus change or minimize.
+struct FolderLaunch {
+    HWND previous{};
+    DWORD previousPid{};
+    HWND tray{};
+    HWND folder{};
+    DWORD launched{};
+    DWORD returned{};
+
+    void Foreground(HWND hwnd, DWORD pid, DWORD time, bool primaryTray,
+                    bool onSecondaryBar, bool isFolder) {
+        if (!hwnd) return;
+        if (primaryTray && onSecondaryBar && previous) {
+            tray = hwnd;
+            folder = nullptr;
+            launched = time;
+            returned = 0;
+        } else if (hwnd == tray) {
+            if (folder && !returned) returned = time;
+        } else if (tray && isFolder && !folder && time - launched <= 2500) {
+            folder = hwnd;
+        } else if (hwnd != folder || returned) {
+            *this = {};
+            if (!primaryTray) {
+                previous = hwnd;
+                previousPid = pid;
+            }
+        }
+    }
+
+    bool Closed(HWND hwnd, DWORD time) const {
+        return hwnd == folder && returned && time - returned <= 500;
+    }
+};
+
+FolderLaunch launch;
+
+bool HasClass(HWND hwnd, PCWSTR wanted) {
+    wchar_t name[64];
+    return hwnd && GetClassName(hwnd, name, ARRAYSIZE(name)) && !lstrcmpi(name, wanted);
+}
+
+HWND PointerRoot() {
+    POINT p;
+    return GetCursorPos(&p) ? GetAncestor(WindowFromPoint(p), GA_ROOT) : nullptr;
+}
+
+void CALLBACK TrackFocus(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD time) {
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(hwnd, &pid)) return;
+    bool primary = HasClass(hwnd, L"Shell_TrayWnd");
+    launch.Foreground(hwnd, pid, time, primary,
+                      primary && HasClass(PointerRoot(), L"Shell_SecondaryTrayWnd"),
+                      HasClass(hwnd, L"CabinetWClass"));
+}
+
+void FolderDestroyed(HWND hwnd, DWORD time) {
+    if (hwnd == launch.previous) {
+        launch = {};
+        return;
+    }
+    if (hwnd != launch.folder) return;
+    const FolderLaunch closed = launch;
+    launch = {};
+    if (!closed.Closed(hwnd, time) || !quietStartup.load() ||
+        GetTickCount() - time > 500 || GetForegroundWindow() != closed.tray)
+        return;
+
+    DWORD pid;
+    if (!GetWindowThreadProcessId(closed.previous, &pid) || pid != closed.previousPid ||
+        !IsWindowEnabled(closed.previous) ||
+        (!AppWindow(closed.previous) && closed.previous != GetShellWindow()) ||
+        IsHungAppWindow(closed.previous)) return;
+    APPBARDATA bar{sizeof(bar)};
+    if (!(SHAppBarMessage(ABM_GETSTATE, &bar) & ABS_AUTOHIDE)) return;
+
+    // Leave keyboard navigation, menus and intentional taskbar clicks alone.
+    GUITHREADINFO gui{sizeof(gui)};
+    HWND hit = PointerRoot();
+    if (!hit || HasClass(hit, L"Shell_TrayWnd") || HasClass(hit, L"Shell_SecondaryTrayWnd") ||
+        !GetGUIThreadInfo(0, &gui) || gui.hwndActive != closed.tray ||
+        gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+        (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)))
+        return;
+    if (GetForegroundWindow() == closed.tray &&
+        GetWindowThreadProcessId(closed.previous, &pid) && pid == closed.previousPid)
+        SetForegroundWindow(closed.previous);
+}
+
 BOOL CALLBACK Remember(HWND hwnd, LPARAM) {
     if (IsWindowVisible(hwnd)) seen.try_emplace(hwnd, Pending{});
     return TRUE;
@@ -222,6 +316,7 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
     }
     if (event == EVENT_OBJECT_DESTROY) {
         seen.erase(hwnd);
+        FolderDestroyed(hwnd, eventTime);
         return;
     }
     if (seen.contains(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd ||
@@ -299,7 +394,10 @@ DWORD WINAPI Watch(void*) {
                                    nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
     auto drag = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART,
                                 nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    auto focus = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                 nullptr, TrackFocus, 0, 0, WINEVENT_OUTOFCONTEXT);
     if (windows && drag) {
+        TrackFocus(nullptr, 0, GetForegroundWindow(), 0, 0, 0, GetTickCount());
         EnumWindows(Remember, 0);
         while (MsgWaitForMultipleObjects(1, &stopEvent, FALSE, INFINITE, QS_ALLINPUT)
                == WAIT_OBJECT_0 + 1) {
@@ -314,6 +412,8 @@ DWORD WINAPI Watch(void*) {
     }
     if (timer) KillTimer(nullptr, timer);
     timer = 0;
+    if (focus) UnhookWinEvent(focus);
+    launch = {};
     if (drag) UnhookWinEvent(drag);
     if (windows) UnhookWinEvent(windows);
     seen.clear();

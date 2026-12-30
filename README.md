@@ -20,7 +20,7 @@ To try it with VS Code, put your pointer on another display and press **Ctrl+Shi
 | On (default) | Maximizes windows that support it. Fixed-size windows move without maximizing. |
 | Off | Keeps the app's launch size or maximized state. The app or Windows supplies the saved size. |
 
-**Prevent startup taskbar flashes** is enabled by default. When a new window starts in the background, Windows can briefly reveal auto-hidden taskbars on other displays. The mod clears that window's attention request once, about 300 ms after it appears. This can also clear a deliberate startup alert. It does not change global taskbar settings, suppress subsequent alerts, or control other apps' notifications. Disable this option to keep normal startup alerts.
+**Prevent startup taskbar flashes** is enabled by default. When a new window starts in the background, Windows can briefly reveal auto-hidden taskbars on other displays. The mod clears that window's attention request once, about 300 ms after it appears. This can also clear a deliberate startup alert. It does not change global taskbar settings, suppress subsequent alerts, or control other apps' notifications. With auto-hide enabled, the same option handles a Windows focus issue after launching File Explorer from a secondary taskbar. If closing the folder sends focus back to the main taskbar, the mod asks Windows to return focus to the previously active app. It skips recovery when the user switched apps, a menu is open, or the pointer is over a taskbar. Disable the option to keep the usual startup alerts and focus behavior.
 
 The mod scales restored bounds for the destination DPI and fits oversized resizable windows to the work area. It leaves visible windows alone when enabled and ignores owned dialogs, tool windows, minimized windows and most shell surfaces. It runs in desktop Explorer and listens for window events outside the target apps.
 
@@ -34,8 +34,8 @@ With two displays and a standard Windhawk installation, run the following in Pow
 $compiler = Join-Path $env:ProgramFiles 'Windhawk\Compiler\bin'
 $env:Path = "$compiler;$env:ProgramData\Windhawk\Engine\Mods\64;$env:Path"
 $test = Join-Path $env:TEMP 'open-on-cursor-monitor-test.exe'
-& "$compiler\clang++.exe" -std=c++23 -target x86_64-w64-mingw32 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 test.cpp -lshcore -ldwmapi -o $test
+& "$compiler\clang++.exe" -std=c++23 -target x86_64-w64-mingw32 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 test.cpp -lshcore -ldwmapi -lshell32 -o $test
 if ($LASTEXITCODE -eq 0) { & $test }
 ```
 
-The tests cover mixed-DPI geometry, oversized windows, custom title bars, maximized launch and restore, fixed-size windows, tool windows, existing windows, alert handling, canceled actions and watcher restarts.
+The tests cover mixed-DPI geometry, oversized windows, custom title bars, maximized launch and restore, fixed-size windows, tool windows, existing windows, alert handling, taskbar focus recovery, canceled actions and watcher restarts.

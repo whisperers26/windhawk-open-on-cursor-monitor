@@ -1,6 +1,7 @@
 // Standalone integration test. Restrict events to this process's disposable
 // windows, even if the user opens other applications while the test runs.
 #include <windows.h>
+#include <shellapi.h>
 #include <cstdio>
 #include <vector>
 #include <atomic>
@@ -27,7 +28,19 @@ static BOOL ObserveFlash(FLASHWINFO* info) {
 static POINT pointer;
 static BOOL TestPointer(POINT* pt) { *pt = pointer; return TRUE; }
 #define GetCursorPos TestPointer
-#define GetForegroundWindow() nullptr
+// Drive the shell guards with a synthetic foreground and record requests.
+static HWND foreground, requested;
+static GUITHREADINFO focusInfo{sizeof(focusInfo)};
+static bool autoHide = true;
+static HWND TestForeground() { return foreground; }
+static BOOL TestActivate(HWND hwnd) { requested = hwnd; return TRUE; }
+static BOOL TestGui(DWORD, GUITHREADINFO* out) { *out = focusInfo; return TRUE; }
+static UINT_PTR TestBar(DWORD, APPBARDATA*) { return autoHide ? ABS_AUTOHIDE : 0; }
+#define GetForegroundWindow TestForeground
+#define SetForegroundWindow TestActivate
+#define GetGUIThreadInfo TestGui
+#define SHAppBarMessage TestBar
+#define WindowFromPoint(pt) foreground
 #define FlashWindowEx ObserveFlash
 #define SetWinEventHook TestHook
 #define GetShellWindow() nullptr
@@ -35,6 +48,10 @@ static BOOL TestPointer(POINT* pt) { *pt = pointer; return TRUE; }
 #undef GetShellWindow
 #undef FlashWindowEx
 #undef GetForegroundWindow
+#undef SetForegroundWindow
+#undef GetGUIThreadInfo
+#undef SHAppBarMessage
+#undef WindowFromPoint
 #undef GetCursorPos
 #undef SetWinEventHook
 
@@ -42,6 +59,40 @@ static int failures;
 static void Check(bool pass, const char* what) {
     printf("%s %s\n", pass ? "PASS" : "FAIL", what);
     failures += !pass;
+}
+
+static void TestFolderClose() {
+    HWND app = reinterpret_cast<HWND>(1);
+    HWND tray = reinterpret_cast<HWND>(2);
+    HWND folder = reinterpret_cast<HWND>(3);
+    HWND other = reinterpret_cast<HWND>(4);
+    FolderLaunch active{};
+    // Replay a secondary taskbar click, folder focus and focus returning
+    // to the primary taskbar just before the folder is destroyed.
+    active.Foreground(app, 10, 0, false, false, false);
+    auto initial = active;
+    active.Foreground(tray, 20, 1000, true, true, false);
+    active.Foreground(folder, 20, 1031, false, false, true);
+    Check(!active.Closed(folder, 1100), "closing without returning to taskbar is ignored");
+    auto closing = active;
+    closing.Foreground(tray, 20, 4344, true, false, false);
+    Check(closing.Closed(folder, 4406) && closing.previous == app &&
+          closing.previousPid == 10, "secondary Explorer close remembers the original app");
+    Check(!closing.Closed(other, 4406), "unrelated window destruction ignored");
+    Check(!closing.Closed(folder, 5010), "late destroy does not steal focus");
+    auto switched = active;
+    switched.Foreground(other, 11, 2800, false, false, false);
+    switched.Foreground(tray, 20, 4344, true, false, false);
+    Check(!switched.Closed(folder, 4406), "switching apps disarms recovery");
+    closing.Foreground(other, 11, 4350, false, false, false);
+    Check(!closing.Closed(folder, 4406), "focus changed during close");
+    auto primary = initial;
+    primary.Foreground(tray, 20, 1000, true, false, false);
+    primary.Foreground(folder, 20, 1031, false, false, true);
+    primary.Foreground(tray, 20, 4344, true, false, false);
+    Check(!primary.Closed(folder, 4406), "primary taskbar launches ignored");
+    active.Foreground(tray, 20, 4344, true, true, false);
+    Check(!active.Closed(folder, 4406), "intentional second taskbar click ignored");
 }
 
 static void Pump(int ms = 400) {
@@ -62,6 +113,7 @@ static BOOL CALLBACK Collect(HMONITOR m, HDC, RECT*, LPARAM list) {
 }
 
 int main() {
+    TestFolderClose();
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Display big{{0, 0, 3840, 2160}, 192}, small{{-2560, 0, 0, 1440}, 144};
     auto fit = FitWindow({0, 0, 1200, 800}, big, small, true);
@@ -86,7 +138,9 @@ int main() {
     RegisterClass(&wc);
     auto open = [&](int show, DWORD ex = 0, DWORD style = WS_OVERLAPPEDWINDOW,
                     int wait = 400) {
-        auto h = CreateWindowEx(ex, wc.lpszClassName, L"Window placement test",
+        // Other installed copies skip untitled external windows. This test
+        // owns the windows, so our in-process watcher still handles them.
+        auto h = CreateWindowEx(ex, wc.lpszClassName, L"",
                                 style, x, y, 800, 600, nullptr, nullptr, wc.hInstance, nullptr);
         ShowWindow(h, show);
         Pump(wait);
@@ -94,6 +148,30 @@ int main() {
     };
     auto screen = [](HWND h) { return MonitorFromWindow(h, MONITOR_DEFAULTTONULL); };
     auto existing = open(SW_SHOWNORMAL);
+    HWND fakeTray = open(SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
+    foreground = focusInfo.hwndActive = fakeTray;
+    auto exerciseClose = [&]() {
+        HWND folder = reinterpret_cast<HWND>(1);
+        DWORD now = GetTickCount();
+        launch = {existing, GetCurrentProcessId(), foreground, folder, now - 2000, now - 62};
+        requested = nullptr;
+        FolderDestroyed(folder, now);
+        return requested;
+    };
+    Check(exerciseClose() == existing, "close requests focus for the previous app");
+    focusInfo.hwndMenuOwner = existing;
+    Check(!exerciseClose(), "menu keeps focus");
+    focusInfo.hwndMenuOwner = nullptr;
+    focusInfo.hwndCapture = existing;
+    Check(!exerciseClose(), "mouse capture keeps focus");
+    focusInfo.hwndCapture = nullptr;
+    autoHide = false;
+    Check(!exerciseClose(), "no recovery when auto-hide is disabled");
+    autoHide = true;
+    quietStartup = false;
+    Check(!exerciseClose(), "quiet startup opt-out also disables focus recovery");
+    foreground = nullptr;
+    DestroyWindow(fakeTray);
     if (!Wh_ModInit()) return 3;
     Pump(150);
     auto h = open(SW_SHOWNORMAL);
