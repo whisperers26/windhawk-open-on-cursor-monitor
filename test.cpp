@@ -26,8 +26,25 @@ static BOOL ObserveFlash(FLASHWINFO* info) {
     return FALSE;
 }
 static POINT pointer;
-static BOOL TestPointer(POINT* pt) { *pt = pointer; return TRUE; }
+static POINT alternate;
+static std::atomic<bool> pointerMoved;
+static BOOL TestPointer(POINT* pt) {
+    *pt = pointerMoved.load() ? alternate : pointer;
+    return TRUE;
+}
 #define GetCursorPos TestPointer
+static std::atomic<bool> emulateUgreen;
+static BOOL TestProcessPath(HANDLE process, DWORD flags, LPWSTR path, PDWORD length) {
+    if (emulateUgreen && GetProcessId(process) == GetCurrentProcessId()) {
+        constexpr wchar_t image[] = L"C:\\Program Files\\UGREEN NAS\\UGREEN NAS.exe";
+        if (*length < ARRAYSIZE(image)) return FALSE;
+        lstrcpyW(path, image);
+        *length = ARRAYSIZE(image) - 1;
+        return TRUE;
+    }
+    return QueryFullProcessImageNameW(process, flags, path, length);
+}
+#define QueryFullProcessImageNameW TestProcessPath
 // Drive the shell guards with a synthetic foreground and record requests.
 static HWND foreground, requested;
 static GUITHREADINFO focusInfo{sizeof(focusInfo)};
@@ -53,6 +70,7 @@ static HWND pointerHit;
 #undef GetGUIThreadInfo
 #undef SHAppBarMessage
 #undef WindowFromPoint
+#undef QueryFullProcessImageNameW
 #undef GetCursorPos
 #undef SetWinEventHook
 
@@ -184,6 +202,7 @@ int main() {
     MONITORINFO info{sizeof(info)};
     GetMonitorInfo(src, &info);
     auto x = info.rcWork.left + 70, y = info.rcWork.top + 70;
+    alternate = {x, y};
     WNDCLASS wc{};
     wc.lpfnWndProc = DefWindowProc;
     wc.hInstance = GetModuleHandle(nullptr);
@@ -205,7 +224,7 @@ int main() {
     HWND fakeTray = open(SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW);
     HWND custom = open(SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
                        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-    Check(!AppWindow(custom) && CanRestoreFocus(custom, GetCurrentProcessId()),
+    Check(InspectWindow(custom) == WindowState::Ignore && CanRestoreFocus(custom, GetCurrentProcessId()),
           "captionless apps can regain focus without changing placement eligibility");
     Check(!CanRestoreFocus(fakeTray, GetCurrentProcessId()), "tool windows cannot regain focus");
     Check(!CanRestoreFocus(custom, GetCurrentProcessId()+1), "reject replaced process");
@@ -266,6 +285,33 @@ int main() {
     Pump();
     Check(screen(h) == src && !IsZoomed(h), "rapid hide cancels pending placement");
     DestroyWindow(h);
+    // UGREEN NAS first shows a caption and minimize button. About 790 ms
+    // later it hides and shows the same HWND with a resizable frame.
+    constexpr DWORD starting = WS_CAPTION | WS_MINIMIZEBOX;
+    auto finishStartup = [](HWND window) {
+        SetWindowLongPtr(window, GWL_STYLE, GetWindowLongPtr(window, GWL_STYLE) |
+                         WS_THICKFRAME | WS_MAXIMIZEBOX);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE);
+    };
+    h = open(SW_SHOWNOACTIVATE, 0, starting, 790);
+    Check(screen(h) == src, "initializing window stays put");
+    pointerMoved = true;
+    ShowWindow(h, SW_HIDE);
+    finishStartup(h);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == dest && IsZoomed(h), "UGREEN startup keeps the first pointer display");
+    pointerMoved = false;
+    DestroyWindow(h);
+    h = open(SW_SHOWNOACTIVATE, 0, starting, 180);
+    NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, h, OBJID_WINDOW, CHILDID_SELF);
+    Pump(50);
+    finishStartup(h);
+    Pump();
+    Check(screen(h) == src && !IsZoomed(h), "drag cancels startup retries");
+    DestroyWindow(h);
     int stopCount = stops.load();
     h = open(SW_SHOWNORMAL, 0, WS_OVERLAPPEDWINDOW, 20);
     DestroyWindow(h);
@@ -294,6 +340,46 @@ int main() {
     ShowWindow(h, SW_SHOW);
     Pump();
     Check(screen(h) == src, "re-show does not move");
+    DestroyWindow(h);
+    wc.lpszClassName = L"Chrome_WidgetWin_1";
+    RegisterClass(&wc);
+    constexpr DWORD resizable = starting | WS_THICKFRAME | WS_MAXIMIZEBOX;
+    h = open(SW_SHOWNOACTIVATE, 0, resizable);
+    ShowWindow(h, SW_HIDE);
+    Pump(150);
+    pointerMoved = true;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == dest, "other Electron windows stay on their existing display");
+    emulateUgreen = true;
+    for (bool onSource : {true, false}) {
+        ShowWindow(h, SW_HIDE);
+        Pump(150);
+        pointerMoved = onSource;
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        Pump();
+        Check(screen(h) == (onSource ? src : dest) && !IsZoomed(h),
+              "UGREEN tray restore samples the current pointer");
+    }
+    ShowWindow(h, SW_SHOWMINNOACTIVE);
+    Pump(150);
+    pointerMoved = true;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Pump();
+    Check(screen(h) == dest, "UGREEN minimize and restore stays put");
+    pointerMoved = false;
+    DestroyWindow(h);
+    emulateUgreen = false;
+    wc.lpszClassName = L"CursorPlacementTest";
+    h = open(SW_SHOWNOACTIVATE, 0, starting, 950);
+    finishStartup(h);
+    Pump();
+    Check(screen(h) == dest && !IsZoomed(h), "late frame without a second show respects maximize off");
+    DestroyWindow(h);
+    h = open(SW_SHOWNOACTIVATE, 0, starting, 3200);
+    finishStartup(h);
+    Pump();
+    Check(screen(h) == src, "late frame after startup deadline is ignored");
     DestroyWindow(h);
     h = open(SW_SHOWMAXIMIZED);
     Check(screen(h) == dest && IsZoomed(h), "off preserves maximized launch");

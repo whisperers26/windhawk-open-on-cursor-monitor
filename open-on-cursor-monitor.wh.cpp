@@ -2,7 +2,7 @@
 // @id              open-on-cursor-monitor
 // @name            Open on Cursor Monitor
 // @description     Open new app windows on the monitor under the pointer. Optionally maximize them.
-// @version         1.2.0
+// @version         1.2.1
 // @author          whisperers26
 // @github          https://github.com/whisperers26
 // @homepage        https://github.com/whisperers26/windhawk-open-on-cursor-monitor
@@ -19,8 +19,13 @@ Place new app windows on the screen under the pointer when they first appear.
 Auto-maximize is on by default. Turn it off to keep the app's usual window
 size or maximized state. Oversized windows are fitted to the work area.
 
-Existing windows, owned dialogs and tool windows are left alone. Switching
-to an existing window or opening a tab does not trigger a move.
+If the app takes time to add its frame or title, the mod checks for up to
+three seconds and keeps the display from the first appearance. Dragging
+the window cancels placement.
+
+Reopening UGREEN NAS from the tray uses the current pointer display.
+Switching apps, restoring minimized windows and opening tabs leave them
+in place. Owned dialogs and tool windows are ignored.
 
 Only reveal taskbars on purpose is on by default. With Windows auto-hide,
 use the screen edge, Start, or a taskbar shortcut such as Win+T or Win+B.
@@ -107,30 +112,36 @@ RECT FitWindow(RECT rect, const Display& from, const Display& to, bool resizable
 }  // namespace
 
 namespace {
-bool AppWindow(HWND hwnd) {
+enum class WindowState { Ignore, Initializing, Ready };
+
+WindowState InspectWindow(HWND hwnd) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
         GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER))
-        return false;
+        return WindowState::Ignore;
     LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
     LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
     if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
-        (style & WS_CAPTION) != WS_CAPTION ||
-        !(style & (WS_SYSMENU | WS_THICKFRAME)))
-        return false;
+        (style & WS_CAPTION) != WS_CAPTION)
+        return WindowState::Ignore;
 
     wchar_t name[128];
-    if (!GetClassName(hwnd, name, ARRAYSIZE(name))) return false;
+    if (!GetClassName(hwnd, name, ARRAYSIZE(name))) return WindowState::Ignore;
     for (auto skip : {L"#32770", L"Windows.UI.Core.CoreWindow", L"Shell_TrayWnd",
                       L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW"}) {
-        if (!lstrcmpi(name, skip)) return false;
+        if (!lstrcmpi(name, skip)) return WindowState::Ignore;
     }
     DWORD cloaked = 0;
     DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (cloaked) return WindowState::Ignore;
+    // Some apps reuse an initially fixed splash window for their main UI.
+    if (!(style & (WS_SYSMENU | WS_THICKFRAME))) return WindowState::Initializing;
     // GetWindowTextLength synchronously messages windows owned by Explorer
     // when running inside Explorer. Avoid blocking the watcher on its host.
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    return !cloaked && (pid == GetCurrentProcessId() || GetWindowTextLength(hwnd) > 0);
+    if (pid != GetCurrentProcessId() && !GetWindowTextLength(hwnd))
+        return WindowState::Initializing;
+    return WindowState::Ready;
 }
 
 struct SizeCheck {
@@ -362,7 +373,7 @@ struct Pending {
     ULONGLONG due;
     DWORD shownAt;
     SizeCheck check{};
-    bool followUp = false;
+    enum Phase { FirstCheck, Initializing, FollowUp } phase = FirstCheck;
 };
 
 // Only the event thread accesses this state. A null monitor marks a window
@@ -370,6 +381,7 @@ struct Pending {
 std::unordered_map<HWND, Pending> seen;
 UINT_PTR timer;
 constexpr UINT settleMs = 100;
+constexpr DWORD startupLimitMs = 3000;
 
 // A click on any taskbar can make the primary Shell_TrayWnd briefly take
 // focus. Windows can select it again after the folder closes. Track only
@@ -426,20 +438,38 @@ bool IsSearchOrStartHost(PCWSTR path) {
            !lstrcmpi(name, L"StartMenuExperienceHost.exe");
 }
 
+bool ProcessPathMatches(DWORD pid, bool (*matches)(PCWSTR)) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[MAX_PATH];
+    DWORD length = ARRAYSIZE(path);
+    bool result = QueryFullProcessImageNameW(process, 0, path, &length) && matches(path);
+    CloseHandle(process);
+    return result;
+}
+
 bool IsShellOverlay(HWND hwnd, DWORD pid) {
     if (pid == GetCurrentProcessId())
         return HasClass(hwnd, L"ApplicationManager_DesktopShellWindow") ||
                HasClass(hwnd, L"XamlExplorerHostIslandWindow");
     // Ordinary UWP apps share this class. Only ignore the shell hosts.
-    if (!HasClass(hwnd, L"Windows.UI.Core.CoreWindow")) return false;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return false;
-    wchar_t path[MAX_PATH];
-    DWORD length = ARRAYSIZE(path);
-    bool overlay = QueryFullProcessImageNameW(process, 0, path, &length) &&
-                   IsSearchOrStartHost(path);
-    CloseHandle(process);
-    return overlay;
+    return HasClass(hwnd, L"Windows.UI.Core.CoreWindow") &&
+           ProcessPathMatches(pid, IsSearchOrStartHost);
+}
+
+// UGREEN NAS keeps its main HWND when closed to the tray. Its auxiliary
+// window lacks the resizable frame and the minimize/maximize buttons.
+bool IsUgreenTrayWindow(HWND hwnd) {
+    constexpr DWORD mainStyle = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    if (IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        (GetWindowLongPtr(hwnd, GWL_STYLE) & mainStyle) != mainStyle ||
+        !HasClass(hwnd, L"Chrome_WidgetWin_1") || GetWindow(hwnd, GW_OWNER))
+        return false;
+    DWORD pid;
+    return GetWindowThreadProcessId(hwnd, &pid) && ProcessPathMatches(pid, [](PCWSTR path) {
+        const wchar_t* slash = wcsrchr(path, L'\\');
+        return lstrcmpi(slash ? slash + 1 : path, L"UGREEN NAS.exe") == 0;
+    });
 }
 
 bool OnTaskbar(HWND primary, HWND hit) {
@@ -522,7 +552,17 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object,
     if (event != EVENT_SYSTEM_MOVESIZESTART &&
         (object != OBJID_WINDOW || child != CHILDID_SELF)) return;
     if (event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_OBJECT_HIDE) {
-        if (auto it = seen.find(hwnd); it != seen.end()) it->second.monitor = nullptr;
+        auto it = seen.find(hwnd);
+        if (it == seen.end()) return;
+        // A splash can briefly hide while switching to the main UI. Keep
+        // its original monitor and deadline. A user drag always cancels.
+        if (event == EVENT_OBJECT_HIDE && it->second.monitor &&
+            it->second.phase == Pending::Initializing) return;
+        it->second.monitor = nullptr;
+        // Treat the next tray open as a fresh launch. Ordinary hides and
+        // minimizes must keep the window on the user's chosen display.
+        if (event == EVENT_OBJECT_HIDE && IsUgreenTrayWindow(hwnd))
+            seen.erase(hwnd);
         return;
     }
     if (event == EVENT_OBJECT_DESTROY) {
@@ -556,10 +596,19 @@ void ProcessPending() {
         auto entry = found->second;
         auto target = entry.monitor;
         DWORD pid;
-        // Expire delayed events after sleep or a busy shell.
-        bool eligible = GetWindowThreadProcessId(hwnd, &pid) && pid == entry.pid &&
-                        GetTickCount() - entry.shownAt <= 800 &&
-                        AppWindow(hwnd) && !IsHungAppWindow(hwnd);
+        // Reject stale first events and timer backlogs independently of
+        // the longer deadline for windows we have actually seen starting.
+        const DWORD age = GetTickCount() - entry.shownAt;
+        const bool initializing = entry.phase == Pending::Initializing;
+        const bool followUp = entry.phase == Pending::FollowUp;
+        auto state = WindowState::Ignore;
+        if (now - entry.due <= 700 &&
+            (followUp || age <= (initializing ? startupLimitMs : 800)) &&
+            GetWindowThreadProcessId(hwnd, &pid) && pid == entry.pid &&
+            !IsHungAppWindow(hwnd)) {
+            state = initializing && !IsWindowVisible(hwnd)
+                ? WindowState::Initializing : InspectWindow(hwnd);
+        }
         auto current = [&]() -> Pending* {
             auto it = seen.find(hwnd);
             if (it == seen.end() || it->second.pid != entry.pid ||
@@ -567,24 +616,32 @@ void ProcessPending() {
                 return nullptr;
             return &it->second;
         };
-        if (!eligible) {
-            if (auto pending = current()) pending->monitor = nullptr;
+        if (auto pending = current(); !pending) {
             continue;
+        } else if (state == WindowState::Initializing && !followUp &&
+                   age < startupLimitMs) {
+            pending->phase = Pending::Initializing;
+            pending->due = now + settleMs;
+            continue;
+        } else if (state != WindowState::Ready) {
+            pending->monitor = nullptr;
+            continue;
+        } else {
+            pending->phase = Pending::FollowUp;
         }
-        if (!current()) continue;
-        if (entry.followUp) {
+        if (followUp) {
             if (entry.check.srcDpi)
                 CorrectDoubleScaling(hwnd, target, entry.check);
             // Windows can start flashing the taskbar after a background
             // launch. Stop just this window's initial request, once.
-            if (quietStartup.load() && current() && GetForegroundWindow() != hwnd) {
+            if (age <= 800 && quietStartup.load() && current() && GetForegroundWindow() != hwnd) {
                 FLASHWINFO stop{sizeof(stop), hwnd, FLASHW_STOP, 0, 0};
                 FlashWindowEx(&stop);
             }
         } else {
             Place(hwnd, target, autoMaximize.load(), entry.check);
             if (entry.check.srcDpi || quietStartup.load()) {
-                entry.followUp = true;
+                entry.phase = Pending::FollowUp;
                 entry.due = now + 200;
                 if (auto pending = current()) *pending = entry;
                 continue;

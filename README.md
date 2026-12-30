@@ -28,7 +28,11 @@ This feature uses private Windows 11 taskbar symbols. It falls back to native be
 
 The mod scales restored bounds for the destination DPI and fits oversized resizable windows to the work area. It leaves visible windows alone when enabled and ignores owned dialogs, tool windows, minimized windows and most shell surfaces. It runs in desktop Explorer and listens for window events outside the target apps.
 
-There can be a brief flash on the original display while an app starts. Placement runs once after a short startup delay. An app can still override its own position later. Elevated, borderless, untitled and custom windows may be skipped. Disabling the mod stops future moves and leaves open windows where they are.
+The first placement check runs after about 100 ms. If a captioned window is still missing its frame controls or title, the mod checks again for up to three seconds from the initial appearance. The target stays on the original pointer display, even if the app briefly hides its startup window during these retries. Dragging cancels the pending move.
+
+UGREEN NAS reuses its main window when closed to the tray. Reopening it from the tray uses the current pointer display. Restoring a minimized window or switching between open apps leaves the window in place.
+
+There can be a brief flash on the original display while an app starts. An app can still override its own position later. Windows can deny placement for elevated apps such as the Windhawk editor. Borderless, untitled and custom windows may be skipped. Disabling the mod stops future moves and leaves open windows where they are.
 
 ## Test locally
 
@@ -42,4 +46,4 @@ $test = Join-Path $env:TEMP 'open-on-cursor-monitor-test.exe'
 if ($LASTEXITCODE -eq 0) { & $test }
 ```
 
-The tests cover mixed-DPI geometry, oversized windows, custom title bars, maximized launch and restore, fixed-size windows, tool windows, existing windows, alert handling, taskbar focus recovery, canceled actions and watcher restarts.
+The tests cover mixed-DPI geometry, oversized windows, custom title bars, delayed frame creation, UGREEN NAS startup and tray simulations, maximized launch and restore, fixed-size windows, tool windows, existing windows, alert handling, taskbar focus recovery, canceled actions and watcher restarts.
